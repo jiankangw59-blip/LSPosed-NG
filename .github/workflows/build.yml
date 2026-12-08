@@ -117,8 +117,13 @@ jobs:
           CMAKE_BIN="$ANDROID_HOME/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake"
           NINJA_BIN="$ANDROID_HOME/cmake/${ANDROID_CMAKE_VERSION}/bin/ninja"
 
-          LSPLANT_A="$(find third_party/lsplant/lsplant/build -name 'liblsplant_static.a' | head -n 1)"
-          DEXBUILDER_A="$(find third_party/lsplant/lsplant/build -name 'libdex_builder_static.a' | head -n 1)"
+          # Ensure static archives are built in LSPlant's .cxx ninja build directory
+          LSPLANT_NINJA_DIR="$(dirname "$(find third_party/lsplant/lsplant/.cxx -name 'build.ninja' | grep arm64-v8a | head -n 1)")"
+          echo "LSPLANT_NINJA_DIR=$LSPLANT_NINJA_DIR"
+          "$NINJA_BIN" -C "$LSPLANT_NINJA_DIR" lsplant_static dex_builder_static
+
+          LSPLANT_A="$(find third_party/lsplant/lsplant -name 'liblsplant_static.a' | head -n 1)"
+          DEXBUILDER_A="$(find third_party/lsplant/lsplant -name 'libdex_builder_static.a' | head -n 1)"
           DOBBY_INC="$(find third_party/dobby/extracted -type d -name 'include' | head -n 1)"
           DOBBY_A="$(find third_party/dobby/extracted -path '*arm64-v8a*' -name '*.a' | head -n 1)"
           LIBCXX_INC="$(find third_party/libcxx/extracted -type d -name 'include' | head -n 1)"
@@ -129,6 +134,10 @@ jobs:
           echo "DOBBY_A=$DOBBY_A"
           echo "LIBCXX_INC=$LIBCXX_INC"
           echo "LIBCXX_A=$LIBCXX_A"
+          test -f "$LSPLANT_A"
+          test -f "$DEXBUILDER_A"
+          test -f "$DOBBY_A"
+          test -f "$LIBCXX_A"
 
           "$CMAKE_BIN" -S native -B native/build-arm64 -G Ninja \
             -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \

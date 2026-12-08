@@ -1,6 +1,7 @@
 // Ultra-slim Zygisk v5 injection loader (C++20, -fno-exceptions -fno-rtti, zero STL).
 // Non-scoped apps immediately set DLCLOSE_MODULE_LIBRARY with zero memory residue.
 
+#include <sys/types.h>
 #include "zygisk.hpp"
 #include "../common/ipc_protocol.h"
 #include "../common/mini_log.h"
