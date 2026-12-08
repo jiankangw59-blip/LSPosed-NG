@@ -9,6 +9,7 @@ set(CMAKE_C_STANDARD 11)
 set(LSPN_SLIM_FLAGS
     -fno-exceptions
     -fno-rtti
+    -fno-threadsafe-statics
     -fvisibility=hidden
     -fvisibility-inlines-hidden
     -ffunction-sections

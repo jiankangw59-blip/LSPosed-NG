@@ -80,7 +80,7 @@ void make_classloader_trusted(JNIEnv *env, jobject class_loader) {
         if (dex_file) {
             jobject cookie = env->GetObjectField(dex_file, cookie_fid);
             if (cookie) {
-                lsplant::MakeDexFileTrusted(env, cookie);
+                (void)lsplant::MakeDexFileTrusted(env, cookie);
                 env->DeleteLocalRef(cookie);
             }
             env->DeleteLocalRef(dex_file);
@@ -286,6 +286,8 @@ bool init_lsplant(JNIEnv *env) {
         .generated_source_name = "",
         .generated_field_name = "h",
         .generated_method_name = "{target}",
+        .executable_memory_allocator = nullptr,
+        .executable_memory_recycler = nullptr,
     };
 
     g_lsplant_ready = lsplant::Init(env, info);
