@@ -49,13 +49,13 @@ jobs:
           path: dist/rust/arm64-v8a
 
   java-dex:
-    name: Decoupled Java DEX (core + API 82 + API 102)
+    name: Decoupled Java DEX (core + API 82/100/101/102)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -77,11 +77,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 21 (for upstream LSPlant Gradle build)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }} & CMake
         run: |

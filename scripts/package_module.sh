@@ -13,9 +13,10 @@ mkdir -p "$STAGE_DIR/webroot" "$STAGE_DIR/bin/arm64-v8a" "$STAGE_DIR/lib/arm64-v
 cp -r "$ROOT_DIR/module/"* "$STAGE_DIR/"
 # KernelSU / APatch WebUI
 cp -r "$ROOT_DIR/webui/"* "$STAGE_DIR/webroot/"
-# Decoupled DEXes
+# Decoupled DEXes (Core + API 82 + API 100 + API 101/102)
 cp "$DIST_DIR/dex/framework-core.dex" "$STAGE_DIR/"
 cp "$DIST_DIR/dex/framework-api82.dex" "$STAGE_DIR/"
+cp "$DIST_DIR/dex/framework-api100.dex" "$STAGE_DIR/"
 cp "$DIST_DIR/dex/framework-api102.dex" "$STAGE_DIR/"
 # Pure-native Rust binaries
 cp "$DIST_DIR/rust/arm64-v8a/lspd" "$STAGE_DIR/bin/arm64-v8a/"

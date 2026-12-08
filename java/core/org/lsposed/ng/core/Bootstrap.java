@@ -2,6 +2,7 @@ package org.lsposed.ng.core;
 
 import android.app.AppComponentFactory;
 import android.content.pm.ApplicationInfo;
+import dalvik.system.InMemoryDexClassLoader;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -9,15 +10,16 @@ import java.util.List;
 
 /**
  * Minimal core bootstrapper (`framework-core.dex`).
- * Dynamically dispatches ONLY the API layers actually required by the scoped modules:
- *  - Modern API 100-102 (`framework-api102.dex`) when `NEED_API_102` is set
- *  - Legacy API 82 (`framework-api82.dex`) when `NEED_API_82` is set
+ * Dynamically mounts ONLY the API layers actually required by the scoped modules
+ * inside isolated child `InMemoryDexClassLoader`s so API 82, API 100, API 101, and API 102
+ * can all coexist cleanly in the same target process without class collisions!
  */
 public final class Bootstrap {
     public static final int FLAG_NEED_API_82 = 1 << 0;
     public static final int FLAG_NEED_API_102 = 1 << 1;
     public static final int FLAG_HOOK_DEBUG = 1 << 2;
     public static final int FLAG_VERBOSE_LOG = 1 << 3;
+    public static final int FLAG_NEED_API_100 = 1 << 5;
 
     public static final class ModuleSpec {
         public final String packageName;
@@ -68,7 +70,10 @@ public final class Bootstrap {
     private static final List<ApiLayerBridge> ACTIVE_BRIDGES = new ArrayList<>();
     private static volatile boolean sFirstPackageDispatched = false;
 
-    public static void init(ClassLoader frameworkClassLoader,
+    public static void init(ClassLoader coreClassLoader,
+                            ByteBuffer api82Dex,
+                            ByteBuffer api100Dex,
+                            ByteBuffer api102Dex,
                             int apiFlags,
                             boolean isSystemServer,
                             String packageName,
@@ -81,8 +86,9 @@ public final class Bootstrap {
         IpcBridge.setProcessName(processName);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 
-        List<ModuleSpec> modernModules = new ArrayList<>();
-        List<ModuleSpec> legacyModules = new ArrayList<>();
+        List<ModuleSpec> api102Modules = new ArrayList<>();
+        List<ModuleSpec> api100Modules = new ArrayList<>();
+        List<ModuleSpec> api82Modules = new ArrayList<>();
 
         int count = modPkgs != null ? modPkgs.length : 0;
         for (int i = 0; i < count; i++) {
@@ -92,29 +98,42 @@ public final class Bootstrap {
                     modInits[i],
                     modApis[i],
                     modBuffers != null ? modBuffers[i] : null);
-            if (spec.apiVersion >= 100) {
-                modernModules.add(spec);
+            if (spec.apiVersion >= 101) {
+                api102Modules.add(spec);
+            } else if (spec.apiVersion == 100) {
+                api100Modules.add(spec);
             } else {
-                legacyModules.add(spec);
+                api82Modules.add(spec);
             }
         }
 
-        // Load ONLY the requested API bridge classes (strict decoupled on-demand loading!)
-        if ((apiFlags & FLAG_NEED_API_102) != 0 && !modernModules.isEmpty()) {
-            ApiLayerBridge modern = instantiateBridge(
-                    frameworkClassLoader, "org.lsposed.ng.api102.ModernModuleLoader");
-            if (modern != null) {
-                modern.loadModules(frameworkClassLoader, isSystemServer, processName, modernModules);
-                ACTIVE_BRIDGES.add(modern);
+        // Isolated child ClassLoader for Modern API 101 & 102
+        if ((apiFlags & FLAG_NEED_API_102) != 0 && api102Dex != null && !api102Modules.isEmpty()) {
+            ClassLoader cl102 = new InMemoryDexClassLoader(api102Dex, coreClassLoader);
+            ApiLayerBridge bridge = instantiateBridge(cl102, "org.lsposed.ng.api102.ModernModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl102, isSystemServer, processName, api102Modules);
+                ACTIVE_BRIDGES.add(bridge);
             }
         }
 
-        if ((apiFlags & FLAG_NEED_API_82) != 0 && !legacyModules.isEmpty()) {
-            ApiLayerBridge legacy = instantiateBridge(
-                    frameworkClassLoader, "org.lsposed.ng.api82.LegacyModuleLoader");
-            if (legacy != null) {
-                legacy.loadModules(frameworkClassLoader, isSystemServer, processName, legacyModules);
-                ACTIVE_BRIDGES.add(legacy);
+        // Isolated child ClassLoader for Modern API 100 (coexists cleanly with API 101/102!)
+        if ((apiFlags & FLAG_NEED_API_100) != 0 && api100Dex != null && !api100Modules.isEmpty()) {
+            ClassLoader cl100 = new InMemoryDexClassLoader(api100Dex, coreClassLoader);
+            ApiLayerBridge bridge = instantiateBridge(cl100, "org.lsposed.ng.api100.Api100ModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl100, isSystemServer, processName, api100Modules);
+                ACTIVE_BRIDGES.add(bridge);
+            }
+        }
+
+        // Isolated child ClassLoader for Legacy API 82
+        if ((apiFlags & FLAG_NEED_API_82) != 0 && api82Dex != null && !api82Modules.isEmpty()) {
+            ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
+            ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl82, isSystemServer, processName, api82Modules);
+                ACTIVE_BRIDGES.add(bridge);
             }
         }
 

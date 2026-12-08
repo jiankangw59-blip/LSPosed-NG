@@ -207,8 +207,10 @@ impl DaemonState {
                 (82, 0, String::new())
             };
 
-            if api_ver >= 100 {
+            if api_ver >= 101 {
                 flags |= api_flags::NEED_API_102;
+            } else if api_ver == 100 {
+                flags |= api_flags::NEED_API_100;
             } else {
                 flags |= api_flags::NEED_API_82;
             }
@@ -217,7 +219,7 @@ impl DaemonState {
 
         // Attach framework anonymous memfds in strict order:
         // [0] liblspd_bridge.so (ABI-matched), [1] framework-core.dex,
-        // [optional] framework-api82.dex, [optional] framework-api102.dex
+        // [optional] framework-api82.dex, [optional] framework-api100.dex, [optional] framework-api102.dex
         let mut fds = Vec::<i32>::new();
         let bridge_key = format!("bridge:{}", req.abi.dir_name());
         if let Some(a) = guard.memfd.get(&bridge_key) {
@@ -228,6 +230,11 @@ impl DaemonState {
         }
         if (flags & api_flags::NEED_API_82) != 0 {
             if let Some(a) = guard.memfd.get("framework-api82.dex") {
+                fds.push(a.raw_fd());
+            }
+        }
+        if (flags & api_flags::NEED_API_100) != 0 {
+            if let Some(a) = guard.memfd.get("framework-api100.dex") {
                 fds.push(a.raw_fd());
             }
         }
@@ -578,6 +585,7 @@ fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) {
     for dex in [
         "framework-core.dex",
         "framework-api82.dex",
+        "framework-api100.dex",
         "framework-api102.dex",
     ] {
         let p = module_dir.join(dex);

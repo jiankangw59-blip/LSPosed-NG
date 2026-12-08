@@ -13,7 +13,7 @@ fi
 
 ui_print "- Extracting core files"
 unzip -o "$ZIPFILE" 'module.prop' 'service.sh' 'action.sh' 'emulated-soft-reboot.sh' 'uninstall.sh' 'sepolicy.rule' \
-  'framework-core.dex' 'framework-api82.dex' 'framework-api102.dex' 'webroot/*' -d "$MODPATH" >&2
+  'framework-core.dex' 'framework-api82.dex' 'framework-api100.dex' 'framework-api102.dex' 'webroot/*' -d "$MODPATH" >&2
 
 ABI64=""
 ABI32=""

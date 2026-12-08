@@ -369,6 +369,7 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
 
     const auto *reply = reinterpret_cast<const LspnZygiskCheckReplyHeader *>(args->reply_payload);
     // Framework DEX FDs start at index 1 (index 0 was liblspd_bridge.so itself).
+    // Order: [1] core.dex, then optional [api82.dex], [api100.dex], [api102.dex].
     uint32_t fw_dex_count = (reply->framework_fd_count > 1) ? (reply->framework_fd_count - 1) : 0;
     if (fw_dex_count == 0 || reply->framework_fd_count > args->fd_count) {
         LOGE("missing framework dex fds");
@@ -376,36 +377,48 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     }
 
     jclass bb_cls = env->FindClass("java/nio/ByteBuffer");
-    jobjectArray dex_buffers = env->NewObjectArray(static_cast<jsize>(fw_dex_count), bb_cls, nullptr);
-    for (uint32_t i = 0; i < fw_dex_count; ++i) {
-        jobject bb = memfd_to_byte_buffer(env, args->fds[1 + i]);
-        if (!bb) {
-            LOGE("failed to mmap framework dex fd[%u]", 1 + i);
-            return -4;
-        }
-        env->SetObjectArrayElement(dex_buffers, static_cast<jsize>(i), bb);
-        env->DeleteLocalRef(bb);
+    jobject core_bb = memfd_to_byte_buffer(env, args->fds[1]);
+    if (!core_bb) {
+        LOGE("failed to mmap framework-core.dex fd[1]");
+        return -4;
     }
 
-    // Create anonymous InMemoryDexClassLoader([core.dex, (api82.dex?), (api102.dex?)], bootCL)
+    // Load ONLY framework-core.dex into the shared parent InMemoryDexClassLoader;
+    // API 82, API 100, and API 101/102 DEXes are mounted in isolated child ClassLoaders
+    // by Bootstrap.init so API 100 and API 101/102 can coexist without class clashes!
+    jobjectArray core_dex_arr = env->NewObjectArray(1, bb_cls, core_bb);
     jclass cl_cls = env->FindClass("java/lang/ClassLoader");
     jmethodID get_sys_cl = env->GetStaticMethodID(cl_cls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
     jobject parent_cl = env->CallStaticObjectMethod(cl_cls, get_sys_cl);
 
     jclass imdcl_cls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
     jmethodID imdcl_ctor = env->GetMethodID(imdcl_cls, "<init>", "([Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-    jobject fw_cl = env->NewObject(imdcl_cls, imdcl_ctor, dex_buffers, parent_cl);
+    jobject fw_cl = env->NewObject(imdcl_cls, imdcl_ctor, core_dex_arr, parent_cl);
     if (!fw_cl || env->ExceptionCheck()) {
         env->ExceptionClear();
-        LOGE("InMemoryDexClassLoader creation failed");
+        LOGE("InMemoryDexClassLoader(core) creation failed");
         return -5;
     }
 
-    // Grant hidden API access to our in-memory framework DEXes
     make_classloader_trusted(env, fw_cl);
 
     if (!register_jni_natives(env, fw_cl)) {
         return -6;
+    }
+
+    // Map optional per-API DEX buffers in fixed flag order: api82, api100, api102
+    uint32_t next_fd_idx = 2;
+    jobject api82_bb = nullptr;
+    jobject api100_bb = nullptr;
+    jobject api102_bb = nullptr;
+    if ((args->api_flags & LSPN_FLAG_NEED_API_82) && next_fd_idx < reply->framework_fd_count) {
+        api82_bb = memfd_to_byte_buffer(env, args->fds[next_fd_idx++]);
+    }
+    if ((args->api_flags & LSPN_FLAG_NEED_API_100) && next_fd_idx < reply->framework_fd_count) {
+        api100_bb = memfd_to_byte_buffer(env, args->fds[next_fd_idx++]);
+    }
+    if ((args->api_flags & LSPN_FLAG_NEED_API_102) && next_fd_idx < reply->framework_fd_count) {
+        api102_bb = memfd_to_byte_buffer(env, args->fds[next_fd_idx++]);
     }
 
     // Parse module descriptors and prepare per-module ByteBuffers for Java Bootstrap
@@ -481,7 +494,8 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     jmethodID boot_init = env->GetStaticMethodID(
         boot_cls,
         "init",
-        "(Ljava/lang/ClassLoader;IZLjava/lang/String;Ljava/lang/String;"
+        "(Ljava/lang/ClassLoader;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;"
+        "IZLjava/lang/String;Ljava/lang/String;"
         "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[Ljava/nio/ByteBuffer;)V");
     if (!boot_init) {
         env->ExceptionClear();
@@ -495,6 +509,9 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         boot_cls,
         boot_init,
         fw_cl,
+        api82_bb,
+        api100_bb,
+        api102_bb,
         static_cast<jint>(args->api_flags),
         args->is_system_server ? JNI_TRUE : JNI_FALSE,
         jpkg_name,

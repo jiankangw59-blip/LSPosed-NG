@@ -9,7 +9,7 @@
 | **守护进程 (`lspd`) & CLI (`lspctl`)** | 独立常驻进程 | **Rust** (`crates/lspd`, `crates/lspctl`) | 彻底脱离 `app_process` / ART，原生 `epoll` + Unix Domain Socket + `SCM_RIGHTS` FD 传递，常驻内存压至数 MB；兼容 `/data/adb/lspd/config/modules_config.db` Schema；原生毫秒级 `lspctl --json` CLI。 |
 | **Zygisk 注入加载层** | `zygote` / App 进程 | **精简 C++20** (`native/zygisk`) | `-fno-exceptions -fno-rtti -DANDROID_STL=none`，零 STL 运行时依赖、体积极小。非作用域进程直接设置 `DLCLOSE_MODULE_LIBRARY` 卸载自身，**零 DEX 加载、零 LSPlant 初始化、零内存残留**。 |
 | **ART Hook 引擎与桥接** | 仅作用域 App 进程内 | **C++** (`native/bridge`) | 复用上游最新 **LSPlant** + 静态 **Dobby** + 自研 `libart.so` ELF 符号解析器，通过 `memfd` + `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` 纯匿名内存加载，隐藏导出符号并剥离调试信息。 |
-| **精简 Java 框架层** | 仅作用域 App ART 内 | **精简 Java** (`java/core`, `java/api102`, `java/api82`) | 拆分为 3 个独立 DEX：`framework-core.dex`、`framework-api102.dex`（完整对标 v2.2.2 **API 102** `HookBuilder`/`Chain`/`HookHandle.replaceHook`/`Invoker`/`PackageReady`/`HotReload`）、`framework-api82.dex`（旧版兼容层），按模块实际需求通过 `memfd` + `InMemoryDexClassLoader` 按需加载。 |
+| **精简 Java 框架层** | 仅作用域 App ART 内 | **精简 Java** (`java/core`, `java/api82`, `java/api100`, `java/api102`) | 拆分为 4 个独立 DEX：`framework-core.dex`、`framework-api82.dex`（旧版 API 82）、`framework-api100.dex`（Modern API 100 独立子 ClassLoader 隔离）、`framework-api102.dex`（完整对标 v2.2.2 **API 101 / 102**），通过 `memfd` + `InMemoryDexClassLoader` 按需加载，四代 API 可在同一进程内无冲突共存。 |
 | **管理界面 (WebUI)** | KernelSU / APatch WebUI | **原生 HTML/CSS/JS** (`webui/`) | 标准 `webroot/` 零寄生管理器，通过 `ksu.exec` 调用原生 Rust `lspctl --json` 实现状态监控、模块开关、作用域配置、日志与 Hook Debug 追踪。 |
 | **dex2oat 包装与 ZN Companion** | `artd` / `installd` | **精简 C++** (`native/dex2oat`, `module/zn_modules.*.txt`) | 防止 Android 9 ~ 17 AOT 内联破坏 Hook，兼容 ZygiskNext companion 配置。 |
 

@@ -70,6 +70,7 @@ pub mod api_flags {
     pub const HOOK_DEBUG: u8 = 1 << 2;
     pub const VERBOSE_LOG: u8 = 1 << 3;
     pub const ENABLE_RESOURCES_HOOK: u8 = 1 << 4;
+    pub const NEED_API_100: u8 = 1 << 5;
 }
 
 /// Target ABI enum matching `native/common/ipc_protocol.h`.
