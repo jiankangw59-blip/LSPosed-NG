@@ -94,6 +94,37 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
     None
 }
 
+/// Extract all top-level `classes*.dex` entries from a module APK for pure
+/// in-memory `InMemoryDexClassLoader` injection (skipping res/assets bloat).
+pub fn extract_apk_dex_blobs(apk_path: &Path) -> Vec<Vec<u8>> {
+    let Ok(file) = File::open(apk_path) else {
+        return Vec::new();
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            let name = entry.name().to_string();
+            if name.starts_with("classes") && name.ends_with(".dex") && !name.contains('/') {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    let mut blobs = Vec::with_capacity(names.len());
+    for name in names {
+        if let Ok(mut entry) = zip.by_name(&name) {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                blobs.push(buf);
+            }
+        }
+    }
+    blobs
+}
+
 /// Parse `/data/system/packages.list` and resolve APK paths under `/data/app` and system partitions.
 pub fn scan_installed_packages(user_id: i32) -> Vec<AppTargetInfo> {
     let mut apk_map = HashMap::<String, String>::new();

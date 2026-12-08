@@ -171,24 +171,29 @@ private:
         }
 
         const auto *reply = reinterpret_cast<const LspnZygiskCheckReplyHeader *>(rep_payload);
-        if (reply->inject == 0) {
+        if (reply->inject == 0 || reply->core_dex_len == 0) {
             // Strictly NOT in scope: unload immediately, zero memory trace!
             free(rep_payload);
             lspn_close_fds(received_fds_, rep_fd_count);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        if (rep_fd_count < 2) {
-            LOGE("query_daemon_via_companion(%s): inject=1 but only %u fds received (expected >=2)",
-                 pkg_name_, rep_fd_count);
+
+        // Load liblspd_bridge.so RIGHT HERE in pre*Specialize while uid=0 & u:r:zygote:s0
+        // (system_file:execute is 100% allowed in zygote, and non-scoped apps NEVER reach here!).
+        bridge_handle_ = dlopen("/data/adb/modules/zygisk_lsposed/lib/arm64-v8a/liblspd_bridge.so",
+                                RTLD_NOW | RTLD_LOCAL);
+        if (!bridge_handle_) {
+            LOGE("dlopen(liblspd_bridge.so) failed in preSpecialize for %s: %s", pkg_name_, dlerror());
             free(rep_payload);
             lspn_close_fds(received_fds_, rep_fd_count);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        LOGI("scoped process %s (uid=%u): inject=1 mods=%u fw_fds=%u total_fds=%u flags=0x%02x",
-             pkg_name_, uid_, reply->module_count, reply->framework_fd_count, rep_fd_count, reply->api_flags);
+        LOGI("scoped %s (uid=%u): inject=1 mods=%u core=%uB api82=%uB api100=%uB api102=%uB flags=0x%02x",
+             pkg_name_, uid_, reply->module_count, reply->core_dex_len,
+             reply->api82_dex_len, reply->api100_dex_len, reply->api102_dex_len, reply->api_flags);
         should_inject_ = true;
         api_flags_ = reply->api_flags;
         reply_payload_ = rep_payload;
@@ -197,34 +202,10 @@ private:
     }
 
     void bootstrap_in_memory() {
-        // FD 0 is sealed memfd of `liblspd_bridge.so` (LSPlant + Dobby + JNI bridge).
-        int bridge_fd = received_fds_[0];
-        if (bridge_fd < 0) return;
-
-        lseek(bridge_fd, 0, SEEK_SET);
-        android_dlextinfo extinfo;
-        memset(&extinfo, 0, sizeof(extinfo));
-        extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET;
-        extinfo.library_fd = bridge_fd;
-        extinfo.library_fd_offset = 0;
-
-        // Anonymous load: no disk path for liblspd_bridge.so in /proc/self/maps!
-        void *handle = android_dlopen_ext("libjit_bridge.so", RTLD_NOW | RTLD_LOCAL, &extinfo);
-        if (!handle) {
-            LOGW("memfd android_dlopen_ext failed (%s); falling back to disk path", dlerror());
-            handle = dlopen("/data/adb/modules/zygisk_lsposed/lib/arm64-v8a/liblspd_bridge.so",
-                            RTLD_NOW | RTLD_LOCAL);
-        }
-        close(bridge_fd);
-        received_fds_[0] = -1;
-
-        if (!handle) {
-            LOGE("failed to load liblspd_bridge.so for %s: %s", pkg_name_, dlerror());
-            return;
-        }
+        if (!bridge_handle_) return;
 
         auto bootstrap_fn = reinterpret_cast<LspnBridgeBootstrapFn>(
-            dlsym(handle, "lspd_bridge_bootstrap"));
+            dlsym(bridge_handle_, "lspd_bridge_bootstrap"));
         if (!bootstrap_fn) {
             LOGE("dlsym(lspd_bridge_bootstrap) failed for %s", pkg_name_);
             return;
@@ -262,6 +243,7 @@ private:
 
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
+    void *bridge_handle_ = nullptr;
     bool should_inject_ = false;
     bool is_system_server_ = false;
     uint8_t api_flags_ = 0;

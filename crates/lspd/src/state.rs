@@ -1,6 +1,9 @@
 //! Core daemon state, scope evaluator, memfd asset manager, and control dispatcher.
 
-use crate::apk_scanner::{inspect_module_apk, scan_installed_packages, scan_xposed_modules, ParsedModuleMeta};
+use crate::apk_scanner::{
+    extract_apk_dex_blobs, inspect_module_apk, scan_installed_packages, scan_xposed_modules,
+    ParsedModuleMeta,
+};
 use crate::db::ConfigDb;
 use crate::memfd::MemfdCache;
 use lspd_protocol::{
@@ -34,6 +37,8 @@ pub struct InnerState {
     pub db: ConfigDb,
     pub settings: DaemonSettings,
     pub memfd: MemfdCache,
+    pub fw_dex_bytes: HashMap<String, Vec<u8>>,
+    pub module_dex_cache: HashMap<String, Vec<Vec<u8>>>,
     pub module_meta: HashMap<String, ParsedModuleMeta>,
     pub logs: VecDeque<LogEntry>,
     pub hook_debug: VecDeque<HookDebugEntry>,
@@ -49,7 +54,7 @@ impl DaemonState {
         let db = ConfigDb::open(&db_path).map_err(|e| format!("open db failed: {e}"))?;
         let settings = db.load_settings();
         let mut memfd = MemfdCache::new();
-        preload_framework_assets(&module_dir, &mut memfd);
+        let fw_dex_bytes = preload_framework_assets(&module_dir, &mut memfd);
 
         let state = Self {
             started_at: Instant::now(),
@@ -64,6 +69,8 @@ impl DaemonState {
                 db,
                 settings,
                 memfd,
+                fw_dex_bytes,
+                module_dex_cache: HashMap::new(),
                 module_meta: HashMap::new(),
                 logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
                 hook_debug: VecDeque::with_capacity(256),
@@ -216,55 +223,57 @@ impl DaemonState {
             resolved.push((row, api_ver, mod_flags, init_classes));
         }
 
-        // Attach framework anonymous memfds in strict order:
-        // [0] liblspd_bridge.so (ABI-matched), [1] framework-core.dex,
-        // [optional] framework-api82.dex, [optional] framework-api100.dex, [optional] framework-api102.dex
-        let mut fds = Vec::<i32>::new();
-        let bridge_key = format!("bridge:{}", req.abi.dir_name());
-        if let Some(a) = guard.memfd.get(&bridge_key) {
-            fds.push(a.raw_fd());
-        }
-        if let Some(a) = guard.memfd.get("framework-core.dex") {
-            fds.push(a.raw_fd());
-        }
-        if (flags & api_flags::NEED_API_82) != 0 {
-            if let Some(a) = guard.memfd.get("framework-api82.dex") {
-                fds.push(a.raw_fd());
-            }
-        }
-        if (flags & api_flags::NEED_API_100) != 0 {
-            if let Some(a) = guard.memfd.get("framework-api100.dex") {
-                fds.push(a.raw_fd());
-            }
-        }
-        if (flags & api_flags::NEED_API_102) != 0 {
-            if let Some(a) = guard.memfd.get("framework-api102.dex") {
-                fds.push(a.raw_fd());
-            }
-        }
-        let framework_fd_count = fds.len() as u16;
+        let core_dex = guard
+            .fw_dex_bytes
+            .get("framework-core.dex")
+            .cloned()
+            .unwrap_or_default();
+        let api82_dex = if (flags & api_flags::NEED_API_82) != 0 {
+            guard
+                .fw_dex_bytes
+                .get("framework-api82.dex")
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let api100_dex = if (flags & api_flags::NEED_API_100) != 0 {
+            guard
+                .fw_dex_bytes
+                .get("framework-api100.dex")
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let api102_dex = if (flags & api_flags::NEED_API_102) != 0 {
+            guard
+                .fw_dex_bytes
+                .get("framework-api102.dex")
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
-        // Attach sealed memfd for each active module APK
         let mut descriptors = Vec::with_capacity(resolved.len());
         for (row, api_version, mod_flags, init_classes) in resolved {
-            let mod_key = format!("mod:{}", row.module_pkg_name);
-            if guard.memfd.get(&mod_key).is_none() {
-                let _ = guard.memfd.load_file(&mod_key, Path::new(&row.apk_path));
-            }
-            let fd_index = if let Some(asset) = guard.memfd.get(&mod_key) {
-                let idx = fds.len() as u16;
-                fds.push(asset.raw_fd());
-                idx
+            let dex_blobs = if let Some(cached) = guard.module_dex_cache.get(&row.module_pkg_name) {
+                cached.clone()
             } else {
-                0xFFFF
+                let extracted = extract_apk_dex_blobs(Path::new(&row.apk_path));
+                guard
+                    .module_dex_cache
+                    .insert(row.module_pkg_name.clone(), extracted.clone());
+                extracted
             };
             descriptors.push(InjectedModuleDescriptor {
                 api_version,
                 flags: mod_flags,
-                fd_index,
                 package_name: row.module_pkg_name,
                 apk_path: row.apk_path,
                 init_classes,
+                dex_blobs,
             });
         }
 
@@ -272,10 +281,13 @@ impl DaemonState {
             ZygiskCheckReply {
                 inject: true,
                 api_flags: flags,
-                framework_fd_count,
+                core_dex,
+                api82_dex,
+                api100_dex,
+                api102_dex,
                 modules: descriptors,
             },
-            fds,
+            Vec::new(),
         )
     }
 
@@ -588,7 +600,8 @@ impl DaemonState {
     }
 }
 
-fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) {
+fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) -> HashMap<String, Vec<u8>> {
+    let mut dex_map = HashMap::new();
     for dex in [
         "framework-core.dex",
         "framework-api82.dex",
@@ -596,8 +609,9 @@ fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) {
         "framework-api102.dex",
     ] {
         let p = module_dir.join(dex);
-        if p.is_file() {
-            let _ = cache.load_file(dex, &p);
+        if let Ok(bytes) = std::fs::read(&p) {
+            let _ = cache.load_bytes(dex, &bytes);
+            dex_map.insert(dex.to_string(), bytes);
         }
     }
     for abi in [
@@ -614,6 +628,7 @@ fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) {
             let _ = cache.load_file(&format!("bridge:{}", abi.dir_name()), &p);
         }
     }
+    dex_map
 }
 
 fn read_prop(name: &str) -> String {

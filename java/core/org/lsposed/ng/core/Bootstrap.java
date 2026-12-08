@@ -31,13 +31,13 @@ public final class Bootstrap {
         public final String apkPath;
         public final String[] initClasses;
         public final int apiVersion;
-        public final ByteBuffer apkBuffer;
+        public final ByteBuffer[] dexBuffers;
 
-        public ModuleSpec(String packageName, String apkPath, String initList, int apiVersion, ByteBuffer apkBuffer) {
+        public ModuleSpec(String packageName, String apkPath, String initList, int apiVersion, ByteBuffer[] dexBuffers) {
             this.packageName = packageName;
             this.apkPath = apkPath;
             this.apiVersion = apiVersion;
-            this.apkBuffer = apkBuffer;
+            this.dexBuffers = dexBuffers;
             if (initList != null && !initList.isEmpty()) {
                 String[] raw = initList.split("\n");
                 List<String> clean = new ArrayList<>();
@@ -87,7 +87,7 @@ public final class Bootstrap {
                             String[] modApks,
                             String[] modInits,
                             int[] modApis,
-                            ByteBuffer[] modBuffers) {
+                            ByteBuffer[][] modDexBuffers) {
         IpcBridge.setProcessName(processName);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 
@@ -102,7 +102,7 @@ public final class Bootstrap {
                     modApks[i],
                     modInits[i],
                     modApis[i],
-                    modBuffers != null ? modBuffers[i] : null);
+                    modDexBuffers != null ? modDexBuffers[i] : null);
             if (spec.apiVersion >= 101) {
                 api102Modules.add(spec);
             } else if (spec.apiVersion == 100) {
@@ -115,6 +115,7 @@ public final class Bootstrap {
         // Isolated child ClassLoader for Modern API 101 & 102
         if ((apiFlags & FLAG_NEED_API_102) != 0 && api102Dex != null && !api102Modules.isEmpty()) {
             ClassLoader cl102 = new InMemoryDexClassLoader(api102Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl102);
             ApiLayerBridge bridge = instantiateBridge(cl102, "org.lsposed.ng.api102.ModernModuleLoader");
             if (bridge != null) {
                 bridge.loadModules(cl102, isSystemServer, processName, api102Modules);
@@ -125,6 +126,7 @@ public final class Bootstrap {
         // Isolated child ClassLoader for Modern API 100 (coexists cleanly with API 101/102!)
         if ((apiFlags & FLAG_NEED_API_100) != 0 && api100Dex != null && !api100Modules.isEmpty()) {
             ClassLoader cl100 = new InMemoryDexClassLoader(api100Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl100);
             ApiLayerBridge bridge = instantiateBridge(cl100, "org.lsposed.ng.api100.Api100ModuleLoader");
             if (bridge != null) {
                 bridge.loadModules(cl100, isSystemServer, processName, api100Modules);
@@ -135,6 +137,7 @@ public final class Bootstrap {
         // Isolated child ClassLoader for Legacy API 82
         if ((apiFlags & FLAG_NEED_API_82) != 0 && api82Dex != null && !api82Modules.isEmpty()) {
             ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl82);
             ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
             if (bridge != null) {
                 bridge.loadModules(cl82, isSystemServer, processName, api82Modules);
@@ -159,54 +162,22 @@ public final class Bootstrap {
     }
 
     /**
-     * Creates an anonymous InMemoryDexClassLoader for a module APK ByteBuffer.
-     * Supports both raw DEX buffers and multi-dex APK ZIP archives (extracting all classes*.dex
-     * in memory without touching disk!) while preserving native library search paths.
+     * Creates an anonymous InMemoryDexClassLoader directly from pre-extracted module DEX buffers
+     * (zero disk open for DEX bytecode!) while preserving native library search paths.
      */
-    public static ClassLoader createModuleClassLoader(ByteBuffer apkBuffer, String apkPath, ClassLoader parent) {
+    public static ClassLoader createModuleClassLoader(ByteBuffer[] dexBuffers, String apkPath, ClassLoader parent) {
         String libPath = (apkPath != null && !apkPath.isEmpty())
                 ? (apkPath + "!/lib/arm64-v8a:" + apkPath + "!/lib/armeabi-v7a")
                 : null;
-        if (apkBuffer != null && apkBuffer.remaining() >= 4) {
-            ByteBuffer dup = apkBuffer.duplicate();
-            byte b0 = dup.get(0);
-            byte b1 = dup.get(1);
-            byte b2 = dup.get(2);
-            byte b3 = dup.get(3);
-            // Raw DEX magic: "dex\n"
-            if (b0 == 'd' && b1 == 'e' && b2 == 'x' && b3 == '\n') {
-                return buildInMemoryCl(new ByteBuffer[]{dup}, libPath, parent);
+        if (dexBuffers != null && dexBuffers.length > 0) {
+            List<ByteBuffer> valid = new ArrayList<>();
+            for (ByteBuffer b : dexBuffers) {
+                if (b != null && b.remaining() > 0) valid.add(b);
             }
-            // APK / ZIP magic: "PK\x03\x04"
-            if (b0 == 'P' && b1 == 'K' && b2 == 0x03 && b3 == 0x04) {
-                try {
-                    byte[] zipBytes = new byte[dup.remaining()];
-                    dup.get(zipBytes);
-                    List<ByteBuffer> dexList = new ArrayList<>();
-                    try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
-                        ZipEntry entry;
-                        byte[] chunk = new byte[16384];
-                        while ((entry = zis.getNextEntry()) != null) {
-                            String name = entry.getName();
-                            if (!entry.isDirectory() && name.startsWith("classes") && name.endsWith(".dex")
-                                    && !name.contains("/")) {
-                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                                int n;
-                                while ((n = zis.read(chunk)) > 0) {
-                                    baos.write(chunk, 0, n);
-                                }
-                                dexList.add(ByteBuffer.wrap(baos.toByteArray()));
-                            }
-                            zis.closeEntry();
-                        }
-                    }
-                    if (!dexList.isEmpty()) {
-                        return buildInMemoryCl(dexList.toArray(new ByteBuffer[0]), libPath, parent);
-                    }
-                } catch (Throwable t) {
-                    IpcBridge.sendLog(5, "LSPosed-NG",
-                            "In-memory APK DEX extraction fallback for " + apkPath + ": " + t);
-                }
+            if (!valid.isEmpty()) {
+                ClassLoader cl = buildInMemoryCl(valid.toArray(new ByteBuffer[0]), libPath, parent);
+                HookBridge.trustClassLoader(cl);
+                return cl;
             }
         }
         return new PathClassLoader(apkPath != null ? apkPath : "", libPath, parent);

@@ -7,7 +7,7 @@ use std::io;
 /// 4-byte ASCII magic: "LSPN" (LSPosed-NG)
 pub const FRAME_MAGIC: u32 = 0x4C53_504E;
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const MAX_FRAME_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: usize = 48 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 16;
 
 /// Default runtime Unix Domain Socket path (created by `lspd`).
@@ -229,30 +229,33 @@ impl ZygiskCheckRequest {
     }
 }
 
-/// Compact module descriptor sent inside `ZygiskCheckReply`.
+/// Compact module payload sent inside `ZygiskCheckReply` (zero SCM_RIGHTS needed!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectedModuleDescriptor {
     /// 82 for Legacy Xposed API, 100/101/102 for Modern libxposed API.
     pub api_version: u16,
     /// Bit 0 = static_scope, Bit 1 = supports_hot_reload.
     pub flags: u16,
-    /// Index into the attached SCM_RIGHTS FD array (`0xFFFF` if path-only).
-    pub fd_index: u16,
     pub package_name: String,
     pub apk_path: String,
     /// Newline-separated init entry classes (`xposed_init` or `META-INF/xposed/java_init.list`).
     pub init_classes: String,
+    /// Extracted raw `classes*.dex` blobs from the module APK (loaded purely via InMemoryDexClassLoader).
+    pub dex_blobs: Vec<Vec<u8>>,
 }
 
 /// Binary Zygisk check reply returned by Rust `lspd`.
+/// Carries framework DEXes + module DEX blobs inline so Android 10-17 SELinux
+/// NEVER strips cross-domain `SCM_RIGHTS` FDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZygiskCheckReply {
     /// `false` => immediately unload via `DLCLOSE_MODULE_LIBRARY` (zero residue).
     pub inject: bool,
     pub api_flags: u8,
-    /// Number of framework FDs at the start of the SCM_RIGHTS array:
-    /// `[bridge_so, core_dex, (api82_dex?), (api102_dex?)]`.
-    pub framework_fd_count: u16,
+    pub core_dex: Vec<u8>,
+    pub api82_dex: Vec<u8>,
+    pub api100_dex: Vec<u8>,
+    pub api102_dex: Vec<u8>,
     pub modules: Vec<InjectedModuleDescriptor>,
 }
 
@@ -261,37 +264,57 @@ impl ZygiskCheckReply {
         Self {
             inject: false,
             api_flags: 0,
-            framework_fd_count: 0,
+            core_dex: Vec::new(),
+            api82_dex: Vec::new(),
+            api100_dex: Vec::new(),
+            api102_dex: Vec::new(),
             modules: Vec::new(),
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.modules.len() * 64);
+        let mut out = Vec::with_capacity(
+            24 + self.core_dex.len()
+                + self.api82_dex.len()
+                + self.api100_dex.len()
+                + self.api102_dex.len()
+                + self.modules.len() * 128,
+        );
         out.push(u8::from(self.inject));
         out.push(self.api_flags);
         out.extend_from_slice(&(self.modules.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.framework_fd_count.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        out.extend_from_slice(&(self.core_dex.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.api82_dex.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.api100_dex.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.api102_dex.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.core_dex);
+        out.extend_from_slice(&self.api82_dex);
+        out.extend_from_slice(&self.api100_dex);
+        out.extend_from_slice(&self.api102_dex);
+
         for m in &self.modules {
             let pkg = m.package_name.as_bytes();
             let apk = m.apk_path.as_bytes();
             let init = m.init_classes.as_bytes();
             out.extend_from_slice(&m.api_version.to_le_bytes());
             out.extend_from_slice(&m.flags.to_le_bytes());
-            out.extend_from_slice(&m.fd_index.to_le_bytes());
+            out.extend_from_slice(&(m.dex_blobs.len() as u16).to_le_bytes());
             out.extend_from_slice(&(pkg.len() as u16).to_le_bytes());
             out.extend_from_slice(&(apk.len() as u16).to_le_bytes());
             out.extend_from_slice(&(init.len() as u16).to_le_bytes());
             out.extend_from_slice(pkg);
             out.extend_from_slice(apk);
             out.extend_from_slice(init);
+            for dex in &m.dex_blobs {
+                out.extend_from_slice(&(dex.len() as u32).to_le_bytes());
+                out.extend_from_slice(dex);
+            }
         }
         out
     }
 
     pub fn decode(buf: &[u8]) -> io::Result<Self> {
-        if buf.len() < 8 {
+        if buf.len() < 20 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "zygisk reply header truncated",
@@ -300,8 +323,26 @@ impl ZygiskCheckReply {
         let inject = buf[0] != 0;
         let api_flags = buf[1];
         let mod_count = u16::from_le_bytes([buf[2], buf[3]]) as usize;
-        let framework_fd_count = u16::from_le_bytes([buf[4], buf[5]]);
-        let mut pos = 8;
+        let core_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        let api82_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+        let api100_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+        let api102_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+        let mut pos = 20usize;
+
+        let take_blob = |buf: &[u8], pos: &mut usize, len: usize| -> io::Result<Vec<u8>> {
+            if buf.len() < *pos + len {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "blob truncated"));
+            }
+            let v = buf[*pos..*pos + len].to_vec();
+            *pos += len;
+            Ok(v)
+        };
+
+        let core_dex = take_blob(buf, &mut pos, core_len)?;
+        let api82_dex = take_blob(buf, &mut pos, api82_len)?;
+        let api100_dex = take_blob(buf, &mut pos, api100_len)?;
+        let api102_dex = take_blob(buf, &mut pos, api102_len)?;
+
         let mut modules = Vec::with_capacity(mod_count);
         for _ in 0..mod_count {
             if buf.len() < pos + 12 {
@@ -312,7 +353,7 @@ impl ZygiskCheckReply {
             }
             let api_version = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
             let flags = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
-            let fd_index = u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]);
+            let dex_count = u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]) as usize;
             let pkg_len = u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize;
             let apk_len = u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
             let init_len = u16::from_le_bytes([buf[pos + 10], buf[pos + 11]]) as usize;
@@ -329,19 +370,33 @@ impl ZygiskCheckReply {
             pos += apk_len;
             let init_classes = String::from_utf8_lossy(&buf[pos..pos + init_len]).into_owned();
             pos += init_len;
+
+            let mut dex_blobs = Vec::with_capacity(dex_count);
+            for _ in 0..dex_count {
+                if buf.len() < pos + 4 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dex len truncated"));
+                }
+                let dlen =
+                    u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+                pos += 4;
+                dex_blobs.push(take_blob(buf, &mut pos, dlen)?);
+            }
             modules.push(InjectedModuleDescriptor {
                 api_version,
                 flags,
-                fd_index,
                 package_name,
                 apk_path,
                 init_classes,
+                dex_blobs,
             });
         }
         Ok(Self {
             inject,
             api_flags,
-            framework_fd_count,
+            core_dex,
+            api82_dex,
+            api100_dex,
+            api102_dex,
             modules,
         })
     }
@@ -580,14 +635,17 @@ mod tests {
         let rep = ZygiskCheckReply {
             inject: true,
             api_flags: api_flags::NEED_API_102 | api_flags::HOOK_DEBUG,
-            framework_fd_count: 3,
+            core_dex: b"dex\n035\0core".to_vec(),
+            api82_dex: Vec::new(),
+            api100_dex: Vec::new(),
+            api102_dex: b"dex\n035\0api102".to_vec(),
             modules: vec![InjectedModuleDescriptor {
                 api_version: 102,
                 flags: 0,
-                fd_index: 3,
                 package_name: "io.example.mod".into(),
                 apk_path: "/data/app/base.apk".into(),
                 init_classes: "io.example.mod.Entry".into(),
+                dex_blobs: vec![b"dex\n035\0mod".to_vec()],
             }],
         };
         let rep_dec = ZygiskCheckReply::decode(&rep.encode()).unwrap();

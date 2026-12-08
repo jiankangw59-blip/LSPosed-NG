@@ -20,8 +20,14 @@ public final class IpcBridge {
     }
 
     public static void sendLog(int level, String tag, String message) {
+        String t = tag != null ? tag : "LSPosed-NG";
+        String m = message != null ? message : "";
         try {
-            nativeSendLog(level, tag != null ? tag : "LSPosed-NG", message != null ? message : "");
+            android.util.Log.println(level >= 2 && level <= 7 ? level : 4, t, m);
+        } catch (Throwable ignored) {
+        }
+        try {
+            nativeSendLog(level, t, m);
         } catch (Throwable ignored) {
         }
     }

@@ -10,7 +10,7 @@ extern "C" {
 // Must stay wire-compatible with `crates/protocol/src/lib.rs`.
 #define LSPN_FRAME_MAGIC       0x4C53504Eu
 #define LSPN_PROTOCOL_VERSION  1u
-#define LSPN_MAX_PAYLOAD       (4u * 1024u * 1024u)
+#define LSPN_MAX_PAYLOAD       (48u * 1024u * 1024u)
 #define LSPN_MAX_FDS           64u
 #define LSPN_DEFAULT_SOCKET    "/data/adb/lspd/run/lspd.sock"
 
@@ -83,14 +83,16 @@ typedef struct LspnZygiskCheckReplyHeader {
     uint8_t  inject;
     uint8_t  api_flags;
     uint16_t module_count;
-    uint16_t framework_fd_count;
-    uint16_t reserved;
+    uint32_t core_dex_len;
+    uint32_t api82_dex_len;
+    uint32_t api100_dex_len;
+    uint32_t api102_dex_len;
 } LspnZygiskCheckReplyHeader;
 
 typedef struct LspnModuleDescHeader {
     uint16_t api_version;
     uint16_t flags;
-    uint16_t fd_index;
+    uint16_t dex_count;
     uint16_t pkg_len;
     uint16_t apk_path_len;
     uint16_t init_classes_len;

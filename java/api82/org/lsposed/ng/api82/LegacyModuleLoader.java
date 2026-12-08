@@ -31,7 +31,7 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
         for (Bootstrap.ModuleSpec spec : modules) {
             try {
                 ClassLoader modCl = Bootstrap.createModuleClassLoader(
-                        spec.apkBuffer, spec.apkPath, frameworkClassLoader);
+                        spec.dexBuffers, spec.apkPath, frameworkClassLoader);
 
                 for (String clsName : spec.initClasses) {
                     Class<?> cls = modCl.loadClass(clsName);

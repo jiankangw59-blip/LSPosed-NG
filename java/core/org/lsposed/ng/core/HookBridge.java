@@ -299,6 +299,7 @@ public final class HookBridge {
     public static native Object allocateObject(Class<?> clazz);
     public static native boolean instanceOf(Object obj, Class<?> clazz);
     public static native boolean setTrusted(Object cookie);
+    public static native void trustClassLoader(ClassLoader classLoader);
     public static native boolean makeInheritable(Class<?> clazz);
     public static native int gettid();
     public static native Method findClassInitializer(Class<?> clazz);

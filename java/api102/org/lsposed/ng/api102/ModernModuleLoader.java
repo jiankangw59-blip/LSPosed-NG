@@ -34,7 +34,7 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
         for (Bootstrap.ModuleSpec spec : modules) {
             try {
                 ClassLoader modCl = Bootstrap.createModuleClassLoader(
-                        spec.apkBuffer, spec.apkPath, frameworkClassLoader);
+                        spec.dexBuffers, spec.apkPath, frameworkClassLoader);
 
                 ModernXposedImpl impl = new ModernXposedImpl(spec.packageName, spec.apkPath);
                 for (String clsName : spec.initClasses) {
