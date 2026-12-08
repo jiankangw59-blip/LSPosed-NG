@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST_DIR="${1:-$ROOT_DIR/dist}"
+DIST_DIR="$(cd "${1:-$ROOT_DIR/dist}" && pwd)"
 STAGE_DIR="$DIST_DIR/stage"
 ZIP_OUT="$DIST_DIR/LSPosed-NG-v3.0.0-arm64-v8a-release.zip"
 
