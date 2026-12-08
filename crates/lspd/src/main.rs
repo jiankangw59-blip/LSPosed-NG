@@ -69,6 +69,20 @@ fn main() {
         }
     };
 
+    // Run full /data/app module metadata scan asynchronously so lspd.sock is
+    // listening in <15ms during post-fs-data before zygote forks system_server.
+    let bg_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let count = bg_state.rescan_modules();
+        bg_state.push_log(
+            4,
+            std::process::id(),
+            0,
+            "lspd",
+            format!("background module scan complete: {count} modules discovered"),
+        );
+    });
+
     if let Err(e) = uds::run_epoll_server(state) {
         eprintln!("lspd server error: {e}");
         std::process::exit(1);

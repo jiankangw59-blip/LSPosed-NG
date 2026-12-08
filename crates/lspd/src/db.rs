@@ -1,5 +1,10 @@
-//! SQLite persistence layer 100% schema-compatible with LSPosed's
-//! `/data/adb/lspd/config/modules_config.db` (`modules`, `scope`, `configs`).
+//! SQLite persistence layer 100% schema-compatible with LSPosed v2.2.2's
+//! `/data/adb/lspd/config/modules_config.db`:
+//!   - `modules (module_pkg_name, apk_path)`
+//!   - `modules_state (module_pkg_name, user_id, enabled, scope_request_blocked)`
+//!   - `scope (module_pkg_name, app_pkg_name, user_id)`
+//!   - `module_configs (module_pkg_name, user_id, group_name, key_name, data)`
+//!   - `lspd_configs`, `app_configs`, `lspd_ng_settings`
 
 use lspd_protocol::{DaemonSettings, ScopeTarget};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -44,30 +49,50 @@ impl ConfigDb {
             PRAGMA synchronous = NORMAL;
 
             CREATE TABLE IF NOT EXISTS modules (
-                mid INTEGER PRIMARY KEY AUTOINCREMENT,
-                module_pkg_name TEXT NOT NULL UNIQUE,
-                apk_path TEXT NOT NULL,
-                enabled BOOLEAN DEFAULT 0 CHECK (enabled IN (0, 1))
+                module_pkg_name TEXT PRIMARY KEY NOT NULL,
+                apk_path TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS modules_state (
+                module_pkg_name TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                enabled BOOLEAN DEFAULT 0,
+                scope_request_blocked BOOLEAN DEFAULT 0,
+                CHECK (enabled IN (0, 1)),
+                CHECK (scope_request_blocked IN (0, 1)),
+                PRIMARY KEY (module_pkg_name, user_id),
+                CONSTRAINT modules_state_constraint
+                    FOREIGN KEY (module_pkg_name) REFERENCES modules (module_pkg_name) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS scope (
-                mid INT,
+                module_pkg_name TEXT NOT NULL,
                 app_pkg_name TEXT NOT NULL,
-                user_id INT NOT NULL,
-                PRIMARY KEY (mid, app_pkg_name, user_id),
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (module_pkg_name, app_pkg_name, user_id),
                 CONSTRAINT scope_module_constraint
-                    FOREIGN KEY (mid) REFERENCES modules (mid) ON DELETE CASCADE
+                    FOREIGN KEY (module_pkg_name) REFERENCES modules (module_pkg_name) ON DELETE CASCADE
             );
 
-            CREATE TABLE IF NOT EXISTS configs (
+            CREATE TABLE IF NOT EXISTS module_configs (
                 module_pkg_name TEXT NOT NULL,
-                user_id INT NOT NULL,
-                "group" TEXT NOT NULL,
-                "key" TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                key_name TEXT NOT NULL,
                 data BLOB NOT NULL,
-                PRIMARY KEY (module_pkg_name, user_id, "group", "key"),
-                CONSTRAINT configs_module_constraint
+                PRIMARY KEY (module_pkg_name, user_id, group_name, key_name),
+                CONSTRAINT config_module_constraint
                     FOREIGN KEY (module_pkg_name) REFERENCES modules (module_pkg_name) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS lspd_configs (
+                key_name TEXT NOT NULL PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_configs (
+                app_pkg_name TEXT NOT NULL PRIMARY KEY,
+                data BLOB NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS lspd_ng_settings (
@@ -89,37 +114,38 @@ impl ConfigDb {
     ) -> rusqlite::Result<i64> {
         self.conn.execute(
             r#"
-            INSERT INTO modules (module_pkg_name, apk_path, enabled)
-            VALUES (?1, ?2, ?3)
+            INSERT INTO modules (module_pkg_name, apk_path)
+            VALUES (?1, ?2)
             ON CONFLICT(module_pkg_name) DO UPDATE SET apk_path = excluded.apk_path
             "#,
-            params![pkg_name, apk_path, i32::from(default_enabled)],
+            params![pkg_name, apk_path],
+        )?;
+        self.conn.execute(
+            r#"
+            INSERT OR IGNORE INTO modules_state (module_pkg_name, user_id, enabled)
+            VALUES (?1, 0, ?2)
+            "#,
+            params![pkg_name, i32::from(default_enabled)],
         )?;
         self.conn.query_row(
-            "SELECT mid FROM modules WHERE module_pkg_name = ?1",
+            "SELECT rowid FROM modules WHERE module_pkg_name = ?1",
             params![pkg_name],
             |r| r.get(0),
         )
     }
 
-    pub fn remove_missing_modules(&self, present_pkgs: &[String]) -> rusqlite::Result<usize> {
-        let existing = self.list_modules()?;
-        let mut removed = 0;
-        for row in existing {
-            if !present_pkgs.iter().any(|p| p == &row.module_pkg_name) {
-                self.conn.execute(
-                    "DELETE FROM modules WHERE mid = ?1",
-                    params![row.mid],
-                )?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-
     pub fn list_modules(&self) -> rusqlite::Result<Vec<DbModuleRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT mid, module_pkg_name, apk_path, enabled FROM modules ORDER BY module_pkg_name ASC",
+            r#"
+            SELECT m.rowid,
+                   m.module_pkg_name,
+                   COALESCE(m.apk_path, ''),
+                   COALESCE(MAX(ms.enabled), 0)
+            FROM modules m
+            LEFT JOIN modules_state ms ON ms.module_pkg_name = m.module_pkg_name
+            GROUP BY m.module_pkg_name
+            ORDER BY m.module_pkg_name ASC
+            "#,
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(DbModuleRow {
@@ -135,7 +161,16 @@ impl ConfigDb {
     pub fn get_module(&self, pkg_name: &str) -> rusqlite::Result<Option<DbModuleRow>> {
         self.conn
             .query_row(
-                "SELECT mid, module_pkg_name, apk_path, enabled FROM modules WHERE module_pkg_name = ?1",
+                r#"
+                SELECT m.rowid,
+                       m.module_pkg_name,
+                       COALESCE(m.apk_path, ''),
+                       COALESCE(MAX(ms.enabled), 0)
+                FROM modules m
+                LEFT JOIN modules_state ms ON ms.module_pkg_name = m.module_pkg_name
+                WHERE m.module_pkg_name = ?1
+                GROUP BY m.module_pkg_name
+                "#,
                 params![pkg_name],
                 |r| {
                     Ok(DbModuleRow {
@@ -150,15 +185,22 @@ impl ConfigDb {
     }
 
     pub fn set_module_enabled(&self, pkg_name: &str, enabled: bool) -> rusqlite::Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE modules SET enabled = ?1 WHERE module_pkg_name = ?2",
-            params![i32::from(enabled), pkg_name],
+        if self.get_module(pkg_name)?.is_none() {
+            return Ok(false);
+        }
+        self.conn.execute(
+            r#"
+            INSERT INTO modules_state (module_pkg_name, user_id, enabled)
+            VALUES (?1, 0, ?2)
+            ON CONFLICT(module_pkg_name, user_id) DO UPDATE SET enabled = excluded.enabled
+            "#,
+            params![pkg_name, i32::from(enabled)],
         )?;
-        Ok(changed > 0)
+        Ok(true)
     }
 
     pub fn disable_all_modules(&self) -> rusqlite::Result<usize> {
-        self.conn.execute("UPDATE modules SET enabled = 0", [])
+        self.conn.execute("UPDATE modules_state SET enabled = 0", [])
     }
 
     pub fn list_scope(
@@ -166,15 +208,12 @@ impl ConfigDb {
         module_pkg: &str,
         user_id: Option<i32>,
     ) -> rusqlite::Result<Vec<ScopeTarget>> {
-        let Some(m) = self.get_module(module_pkg)? else {
-            return Ok(Vec::new());
-        };
         let mut out = Vec::new();
         if let Some(uid) = user_id {
             let mut stmt = self.conn.prepare(
-                "SELECT app_pkg_name, user_id FROM scope WHERE mid = ?1 AND user_id = ?2 ORDER BY app_pkg_name ASC",
+                "SELECT app_pkg_name, user_id FROM scope WHERE module_pkg_name = ?1 AND user_id = ?2 ORDER BY app_pkg_name ASC",
             )?;
-            let iter = stmt.query_map(params![m.mid, uid], |r| {
+            let iter = stmt.query_map(params![module_pkg, uid], |r| {
                 Ok(ScopeTarget {
                     app_pkg_name: r.get(0)?,
                     user_id: r.get(1)?,
@@ -185,9 +224,9 @@ impl ConfigDb {
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT app_pkg_name, user_id FROM scope WHERE mid = ?1 ORDER BY user_id ASC, app_pkg_name ASC",
+                "SELECT app_pkg_name, user_id FROM scope WHERE module_pkg_name = ?1 ORDER BY user_id ASC, app_pkg_name ASC",
             )?;
-            let iter = stmt.query_map(params![m.mid], |r| {
+            let iter = stmt.query_map(params![module_pkg], |r| {
                 Ok(ScopeTarget {
                     app_pkg_name: r.get(0)?,
                     user_id: r.get(1)?,
@@ -201,14 +240,14 @@ impl ConfigDb {
     }
 
     pub fn add_scope(&self, module_pkg: &str, targets: &[ScopeTarget]) -> rusqlite::Result<bool> {
-        let Some(m) = self.get_module(module_pkg)? else {
+        if self.get_module(module_pkg)?.is_none() {
             return Ok(false);
-        };
+        }
         let tx = self.conn.unchecked_transaction()?;
         for t in targets {
             tx.execute(
-                "INSERT OR IGNORE INTO scope (mid, app_pkg_name, user_id) VALUES (?1, ?2, ?3)",
-                params![m.mid, t.app_pkg_name, t.user_id],
+                "INSERT OR IGNORE INTO scope (module_pkg_name, app_pkg_name, user_id) VALUES (?1, ?2, ?3)",
+                params![module_pkg, t.app_pkg_name, t.user_id],
             )?;
         }
         tx.commit()?;
@@ -220,14 +259,14 @@ impl ConfigDb {
         module_pkg: &str,
         targets: &[ScopeTarget],
     ) -> rusqlite::Result<bool> {
-        let Some(m) = self.get_module(module_pkg)? else {
+        if self.get_module(module_pkg)?.is_none() {
             return Ok(false);
-        };
+        }
         let tx = self.conn.unchecked_transaction()?;
         for t in targets {
             tx.execute(
-                "DELETE FROM scope WHERE mid = ?1 AND app_pkg_name = ?2 AND user_id = ?3",
-                params![m.mid, t.app_pkg_name, t.user_id],
+                "DELETE FROM scope WHERE module_pkg_name = ?1 AND app_pkg_name = ?2 AND user_id = ?3",
+                params![module_pkg, t.app_pkg_name, t.user_id],
             )?;
         }
         tx.commit()?;
@@ -235,15 +274,18 @@ impl ConfigDb {
     }
 
     pub fn set_scope(&self, module_pkg: &str, targets: &[ScopeTarget]) -> rusqlite::Result<bool> {
-        let Some(m) = self.get_module(module_pkg)? else {
+        if self.get_module(module_pkg)?.is_none() {
             return Ok(false);
-        };
+        }
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM scope WHERE mid = ?1", params![m.mid])?;
+        tx.execute(
+            "DELETE FROM scope WHERE module_pkg_name = ?1",
+            params![module_pkg],
+        )?;
         for t in targets {
             tx.execute(
-                "INSERT OR IGNORE INTO scope (mid, app_pkg_name, user_id) VALUES (?1, ?2, ?3)",
-                params![m.mid, t.app_pkg_name, t.user_id],
+                "INSERT OR IGNORE INTO scope (module_pkg_name, app_pkg_name, user_id) VALUES (?1, ?2, ?3)",
+                params![module_pkg, t.app_pkg_name, t.user_id],
             )?;
         }
         tx.commit()?;
@@ -251,16 +293,17 @@ impl ConfigDb {
     }
 
     pub fn clear_scope(&self, module_pkg: &str) -> rusqlite::Result<bool> {
-        let Some(m) = self.get_module(module_pkg)? else {
+        if self.get_module(module_pkg)?.is_none() {
             return Ok(false);
-        };
-        self.conn
-            .execute("DELETE FROM scope WHERE mid = ?1", params![m.mid])?;
+        }
+        self.conn.execute(
+            "DELETE FROM scope WHERE module_pkg_name = ?1",
+            params![module_pkg],
+        )?;
         Ok(true)
     }
 
     /// Hot-path query used by `preAppSpecialize` / `preServerSpecialize`.
-    /// Returns only enabled modules targeting `(app_pkg_name, user_id)` (or `"system"` / `"android"` for system_server).
     pub fn modules_for_target(
         &self,
         app_pkg_name: &str,
@@ -271,11 +314,12 @@ impl ConfigDb {
         if is_system_server {
             let mut stmt = self.conn.prepare(
                 r#"
-                SELECT DISTINCT m.mid, m.module_pkg_name, m.apk_path, m.enabled
+                SELECT DISTINCT m.rowid, m.module_pkg_name, COALESCE(m.apk_path, ''), ms.enabled
                 FROM modules m
-                JOIN scope s ON s.mid = m.mid
-                WHERE m.enabled = 1 AND s.app_pkg_name IN ('system', 'android')
-                ORDER BY m.mid ASC
+                JOIN modules_state ms ON ms.module_pkg_name = m.module_pkg_name
+                JOIN scope s ON s.module_pkg_name = m.module_pkg_name
+                WHERE ms.enabled = 1 AND s.app_pkg_name IN ('system', 'android')
+                ORDER BY m.rowid ASC
                 "#,
             )?;
             let iter = stmt.query_map([], |r| {
@@ -292,11 +336,15 @@ impl ConfigDb {
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
-                SELECT DISTINCT m.mid, m.module_pkg_name, m.apk_path, m.enabled
+                SELECT DISTINCT m.rowid, m.module_pkg_name, COALESCE(m.apk_path, ''), ms.enabled
                 FROM modules m
-                JOIN scope s ON s.mid = m.mid
-                WHERE m.enabled = 1 AND s.app_pkg_name = ?1 AND s.user_id = ?2
-                ORDER BY m.mid ASC
+                JOIN modules_state ms ON ms.module_pkg_name = m.module_pkg_name
+                JOIN scope s ON s.module_pkg_name = m.module_pkg_name
+                WHERE ms.enabled = 1
+                  AND (ms.user_id = ?2 OR ms.user_id = 0)
+                  AND s.app_pkg_name = ?1
+                  AND s.user_id = ?2
+                ORDER BY m.rowid ASC
                 "#,
             )?;
             let iter = stmt.query_map(params![app_pkg_name, user_id], |r| {
@@ -314,10 +362,10 @@ impl ConfigDb {
         Ok(out)
     }
 
-    pub fn scope_count(&self, mid: i64) -> rusqlite::Result<usize> {
+    pub fn scope_count_by_pkg(&self, module_pkg: &str) -> rusqlite::Result<usize> {
         let c: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM scope WHERE mid = ?1",
-            params![mid],
+            "SELECT COUNT(*) FROM scope WHERE module_pkg_name = ?1",
+            params![module_pkg],
             |r| r.get(0),
         )?;
         Ok(c.max(0) as usize)
@@ -330,7 +378,7 @@ impl ConfigDb {
         group: &str,
     ) -> rusqlite::Result<HashMap<String, Vec<u8>>> {
         let mut stmt = self.conn.prepare(
-            r#"SELECT "key", data FROM configs WHERE module_pkg_name = ?1 AND user_id = ?2 AND "group" = ?3"#,
+            "SELECT key_name, data FROM module_configs WHERE module_pkg_name = ?1 AND user_id = ?2 AND group_name = ?3",
         )?;
         let rows = stmt.query_map(params![module_pkg, user_id, group], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -341,26 +389,6 @@ impl ConfigDb {
             map.insert(k, v);
         }
         Ok(map)
-    }
-
-    pub fn put_remote_pref(
-        &self,
-        module_pkg: &str,
-        user_id: i32,
-        group: &str,
-        key: &str,
-        data: &[u8],
-    ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            r#"
-            INSERT INTO configs (module_pkg_name, user_id, "group", "key", data)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(module_pkg_name, user_id, "group", "key")
-            DO UPDATE SET data = excluded.data
-            "#,
-            params![module_pkg, user_id, group, key, data],
-        )?;
-        Ok(())
     }
 
     pub fn load_settings(&self) -> DaemonSettings {
@@ -418,7 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn db_scope_and_module_lifecycle() {
+    fn db_v2_schema_scope_and_module_lifecycle() {
         let db = ConfigDb::open_in_memory().unwrap();
         let mid = db
             .upsert_module("io.test.mod102", "/data/app/base.apk", false)

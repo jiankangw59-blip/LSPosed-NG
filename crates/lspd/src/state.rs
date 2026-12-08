@@ -70,14 +70,13 @@ impl DaemonState {
             }),
         };
 
-        state.rescan_modules();
         state.push_log(
             4,
             std::process::id(),
             0,
             "lspd",
             format!(
-                "{FRAMEWORK_NAME} {FRAMEWORK_VERSION} (API {FRAMEWORK_API_VERSION}) daemon initialized"
+                "{FRAMEWORK_NAME} {FRAMEWORK_VERSION} (API {FRAMEWORK_API_VERSION}) daemon initialized (async module scan pending)"
             ),
         );
         Ok(state)
@@ -384,7 +383,7 @@ impl DaemonState {
                         continue;
                     }
                     let meta = guard.module_meta.get(&row.module_pkg_name);
-                    let scope_count = guard.db.scope_count(row.mid).unwrap_or(0);
+                    let scope_count = guard.db.scope_count_by_pkg(&row.module_pkg_name).unwrap_or(0);
                     out.push(ModuleSummary {
                         mid: row.mid,
                         package_name: row.module_pkg_name,

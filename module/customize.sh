@@ -12,7 +12,7 @@ if [ "$ARCH" != "arm64" ] && [ "$ARCH" != "arm" ] && [ "$ARCH" != "x64" ] && [ "
 fi
 
 ui_print "- Extracting core files"
-unzip -o "$ZIPFILE" 'module.prop' 'service.sh' 'action.sh' 'emulated-soft-reboot.sh' 'uninstall.sh' 'sepolicy.rule' \
+unzip -o "$ZIPFILE" 'module.prop' 'post-fs-data.sh' 'service.sh' 'action.sh' 'emulated-soft-reboot.sh' 'uninstall.sh' 'sepolicy.rule' \
   'framework-core.dex' 'framework-api82.dex' 'framework-api100.dex' 'framework-api102.dex' 'webroot/*' -d "$MODPATH" >&2
 
 ABI64=""
@@ -57,7 +57,7 @@ if unzip -l "$ZIPFILE" "zn_modules.$PRIMARY_ABI.txt" >/dev/null 2>&1; then
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-chmod 0755 "$MODPATH/lspd" "$MODPATH/lspctl" "$MODPATH/service.sh" "$MODPATH/action.sh" "$MODPATH/emulated-soft-reboot.sh" "$MODPATH/uninstall.sh"
+chmod 0755 "$MODPATH/lspd" "$MODPATH/lspctl" "$MODPATH/post-fs-data.sh" "$MODPATH/service.sh" "$MODPATH/action.sh" "$MODPATH/emulated-soft-reboot.sh" "$MODPATH/uninstall.sh"
 if [ -f "$MODPATH/bin/dex2oat64" ]; then
   set_perm "$MODPATH/bin/dex2oat64" 0 2000 0755 u:object_r:dex2oat_exec:s0
 fi
