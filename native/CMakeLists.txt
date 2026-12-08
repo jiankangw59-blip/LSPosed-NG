@@ -82,6 +82,7 @@ if (LSPLANT_INCLUDE_DIR AND LSPLANT_STATIC_LIB AND DOBBY_INCLUDE_DIR AND DOBBY_S
         "${LSPLANT_STATIC_LIB}"
         "${DOBBY_STATIC_LIB}"
         log
+        z
     )
     if (DEX_BUILDER_STATIC_LIB AND EXISTS "${DEX_BUILDER_STATIC_LIB}")
         target_link_libraries(lspd_bridge PRIVATE "${DEX_BUILDER_STATIC_LIB}")
