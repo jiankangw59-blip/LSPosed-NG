@@ -7,13 +7,13 @@
 #include "../common/mini_log.h"
 #include "../common/uds_client.h"
 
-#include <android/dlext.h>
-#include <dlfcn.h>
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+extern "C" int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args);
 
 namespace {
 
@@ -172,19 +172,7 @@ private:
 
         const auto *reply = reinterpret_cast<const LspnZygiskCheckReplyHeader *>(rep_payload);
         if (reply->inject == 0 || reply->core_dex_len == 0) {
-            // Strictly NOT in scope: unload immediately, zero memory trace!
-            free(rep_payload);
-            lspn_close_fds(received_fds_, rep_fd_count);
-            api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-            return;
-        }
-
-        // Load liblspd_bridge.so RIGHT HERE in pre*Specialize while uid=0 & u:r:zygote:s0
-        // (system_file:execute is 100% allowed in zygote, and non-scoped apps NEVER reach here!).
-        bridge_handle_ = dlopen("/data/adb/modules/zygisk_lsposed/lib/arm64-v8a/liblspd_bridge.so",
-                                RTLD_NOW | RTLD_LOCAL);
-        if (!bridge_handle_) {
-            LOGE("dlopen(liblspd_bridge.so) failed in preSpecialize for %s: %s", pkg_name_, dlerror());
+            // Strictly NOT in scope: unload immediately via DLCLOSE_MODULE_LIBRARY, zero memory trace!
             free(rep_payload);
             lspn_close_fds(received_fds_, rep_fd_count);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
@@ -202,15 +190,6 @@ private:
     }
 
     void bootstrap_in_memory() {
-        if (!bridge_handle_) return;
-
-        auto bootstrap_fn = reinterpret_cast<LspnBridgeBootstrapFn>(
-            dlsym(bridge_handle_, "lspd_bridge_bootstrap"));
-        if (!bootstrap_fn) {
-            LOGE("dlsym(lspd_bridge_bootstrap) failed for %s", pkg_name_);
-            return;
-        }
-
         LspnBridgeInitArgs init_args;
         init_args.api_flags = api_flags_;
         init_args.is_system_server = is_system_server_ ? 1 : 0;
@@ -222,7 +201,7 @@ private:
         init_args.fds = received_fds_;
         init_args.fd_count = received_fd_count_;
 
-        int rc = bootstrap_fn(env_, &init_args);
+        int rc = lspd_bridge_bootstrap(env_, &init_args);
         if (rc != 0) {
             LOGE("lspd_bridge_bootstrap returned %d for %s", rc, pkg_name_);
         } else {
@@ -243,7 +222,6 @@ private:
 
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
-    void *bridge_handle_ = nullptr;
     bool should_inject_ = false;
     bool is_system_server_ = false;
     uint8_t api_flags_ = 0;

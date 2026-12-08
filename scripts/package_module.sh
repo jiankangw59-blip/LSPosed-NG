@@ -23,7 +23,6 @@ cp "$DIST_DIR/rust/arm64-v8a/lspd" "$STAGE_DIR/bin/arm64-v8a/"
 cp "$DIST_DIR/rust/arm64-v8a/lspctl" "$STAGE_DIR/bin/arm64-v8a/"
 # Slim C++ native libraries & dex2oat wrapper
 cp "$DIST_DIR/native/arm64-v8a/libzygisk_loader.so" "$STAGE_DIR/lib/arm64-v8a/"
-cp "$DIST_DIR/native/arm64-v8a/liblspd_bridge.so" "$STAGE_DIR/lib/arm64-v8a/"
 cp "$DIST_DIR/native/arm64-v8a/libpreload.so" "$STAGE_DIR/lib/arm64-v8a/"
 cp "$DIST_DIR/native/arm64-v8a/dex2oat_wrapper" "$STAGE_DIR/bin/arm64-v8a/"
 

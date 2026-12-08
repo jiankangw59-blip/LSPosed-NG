@@ -38,7 +38,6 @@ pub struct InnerState {
     pub settings: DaemonSettings,
     pub memfd: MemfdCache,
     pub fw_dex_bytes: HashMap<String, Vec<u8>>,
-    pub module_dex_cache: HashMap<String, Vec<Vec<u8>>>,
     pub module_meta: HashMap<String, ParsedModuleMeta>,
     pub logs: VecDeque<LogEntry>,
     pub hook_debug: VecDeque<HookDebugEntry>,
@@ -70,7 +69,6 @@ impl DaemonState {
                 settings,
                 memfd,
                 fw_dex_bytes,
-                module_dex_cache: HashMap::new(),
                 module_meta: HashMap::new(),
                 logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
                 hook_debug: VecDeque::with_capacity(256),
@@ -99,13 +97,6 @@ impl DaemonState {
             let _ = guard
                 .db
                 .upsert_module(&meta.package_name, &meta.apk_path, false);
-            // Warm memfd cache for enabled modules only (saves memory for disabled modules)
-            if let Ok(Some(row)) = guard.db.get_module(&meta.package_name) {
-                if row.enabled {
-                    let key = format!("mod:{}", meta.package_name);
-                    let _ = guard.memfd.load_file(&key, Path::new(&meta.apk_path));
-                }
-            }
             guard.module_meta.insert(meta.package_name.clone(), meta);
         }
 
@@ -256,17 +247,13 @@ impl DaemonState {
             Vec::new()
         };
 
+        // Release mutex BEFORE extracting APK DEX blobs on demand so lspd stays
+        // non-blocking and keeps RSS pinned around ~6-8 MB (never caching 300 MB of module DEXes!).
+        drop(guard);
+
         let mut descriptors = Vec::with_capacity(resolved.len());
         for (row, api_version, mod_flags, init_classes) in resolved {
-            let dex_blobs = if let Some(cached) = guard.module_dex_cache.get(&row.module_pkg_name) {
-                cached.clone()
-            } else {
-                let extracted = extract_apk_dex_blobs(Path::new(&row.apk_path));
-                guard
-                    .module_dex_cache
-                    .insert(row.module_pkg_name.clone(), extracted.clone());
-                extracted
-            };
+            let dex_blobs = extract_apk_dex_blobs(Path::new(&row.apk_path));
             descriptors.push(InjectedModuleDescriptor {
                 api_version,
                 flags: mod_flags,
@@ -444,13 +431,9 @@ impl DaemonState {
                 }))
             }
             CtlRequest::ModuleEnable { package_name } => {
-                let mut guard = self.inner.lock().unwrap();
+                let guard = self.inner.lock().unwrap();
                 match guard.db.set_module_enabled(&package_name, true) {
                     Ok(true) => {
-                        if let Ok(Some(row)) = guard.db.get_module(&package_name) {
-                            let key = format!("mod:{package_name}");
-                            let _ = guard.memfd.load_file(&key, Path::new(&row.apk_path));
-                        }
                         CtlResponse::ok(serde_json::json!({ "package_name": package_name, "enabled": true }))
                     }
                     Ok(false) => CtlResponse::err(format!("module not found: {package_name}")),

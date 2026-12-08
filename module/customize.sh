@@ -33,7 +33,6 @@ unzip -o -j "$ZIPFILE" "bin/$PRIMARY_ABI/lspctl" -d "$MODPATH" >&2
 if [ -n "$ABI64" ]; then
   unzip -o -j "$ZIPFILE" "lib/$ABI64/libzygisk_loader.so" -d "$MODPATH/zygisk" >&2 && \
     mv "$MODPATH/zygisk/libzygisk_loader.so" "$MODPATH/zygisk/$ABI64.so"
-  unzip -o -j "$ZIPFILE" "lib/$ABI64/liblspd_bridge.so" -d "$MODPATH/lib/$ABI64" >&2
   unzip -o -j "$ZIPFILE" "lib/$ABI64/libpreload.so" -d "$MODPATH/lib" >&2 && \
     mv "$MODPATH/lib/libpreload.so" "$MODPATH/lib/libpreload64.so"
   unzip -o -j "$ZIPFILE" "bin/$ABI64/dex2oat_wrapper" -d "$MODPATH/bin" >&2 && \
@@ -41,10 +40,8 @@ if [ -n "$ABI64" ]; then
 fi
 
 if [ -n "$ABI32" ] && unzip -l "$ZIPFILE" 2>/dev/null | grep -q "lib/$ABI32/libzygisk_loader.so"; then
-  mkdir -p "$MODPATH/lib/$ABI32"
   unzip -o -j "$ZIPFILE" "lib/$ABI32/libzygisk_loader.so" -d "$MODPATH/zygisk" >&2 && \
     mv "$MODPATH/zygisk/libzygisk_loader.so" "$MODPATH/zygisk/$ABI32.so"
-  unzip -o -j "$ZIPFILE" "lib/$ABI32/liblspd_bridge.so" -d "$MODPATH/lib/$ABI32" >&2
   unzip -o -j "$ZIPFILE" "lib/$ABI32/libpreload.so" -d "$MODPATH/lib" >&2 && \
     mv "$MODPATH/lib/libpreload.so" "$MODPATH/lib/libpreload32.so"
   unzip -o -j "$ZIPFILE" "bin/$ABI32/dex2oat_wrapper" -d "$MODPATH/bin" >&2 && \

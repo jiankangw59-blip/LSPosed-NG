@@ -158,7 +158,6 @@ jobs:
 
           mkdir -p dist/native/arm64-v8a
           cp native/build-arm64/libzygisk_loader.so \
-             native/build-arm64/liblspd_bridge.so \
              native/build-arm64/libpreload.so \
              native/build-arm64/dex2oat_wrapper \
              dist/native/arm64-v8a/
