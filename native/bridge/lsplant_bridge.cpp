@@ -25,6 +25,61 @@ namespace {
 lspn::ElfResolver g_art_resolver;
 bool g_lsplant_ready = false;
 
+struct SavedBootstrapPayload {
+    uint8_t *buf = nullptr;
+    uint32_t len = 0;
+    uint8_t api_flags = 0;
+    bool is_system_server = false;
+    char *package_name = nullptr;
+    char *process_name = nullptr;
+};
+
+SavedBootstrapPayload g_saved_payload;
+pthread_mutex_t g_saved_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Convert arbitrary standard UTF-8 bytes (including 4-byte emoji / surrogate pairs)
+// into a Java String via UTF-16 `NewString`, avoiding ART CheckJNI `NewStringUTF` aborts.
+jstring utf8_to_jstring(JNIEnv *env, const uint8_t *data, uint32_t len) {
+    if (!data || len == 0) return env->NewString(nullptr, 0);
+    // Worst case: 1 UTF-16 code unit per UTF-8 byte (for 4-byte UTF-8 -> 2 code units <= 4)
+    jchar *u16 = static_cast<jchar *>(malloc(sizeof(jchar) * (static_cast<size_t>(len) + 1)));
+    if (!u16) return env->NewString(nullptr, 0);
+    jsize out = 0;
+    uint32_t i = 0;
+    while (i < len) {
+        uint8_t b = data[i];
+        if (b < 0x80) {
+            u16[out++] = static_cast<jchar>(b);
+            i += 1;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < len) {
+            uint32_t cp = ((b & 0x1F) << 6) | (data[i + 1] & 0x3F);
+            u16[out++] = static_cast<jchar>(cp);
+            i += 2;
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < len) {
+            uint32_t cp = ((b & 0x0F) << 12) | ((data[i + 1] & 0x3F) << 6) | (data[i + 2] & 0x3F);
+            u16[out++] = static_cast<jchar>(cp);
+            i += 3;
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < len) {
+            uint32_t cp = ((b & 0x07) << 18) | ((data[i + 1] & 0x3F) << 12) |
+                          ((data[i + 2] & 0x3F) << 6) | (data[i + 3] & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                cp -= 0x10000;
+                u16[out++] = static_cast<jchar>(0xD800 | (cp >> 10));
+                u16[out++] = static_cast<jchar>(0xDC00 | (cp & 0x3FF));
+            } else {
+                u16[out++] = 0xFFFD;
+            }
+            i += 4;
+        } else {
+            u16[out++] = 0xFFFD;
+            i += 1;
+        }
+    }
+    jstring s = env->NewString(u16, out);
+    free(u16);
+    return s;
+}
+
 // Copy raw DEX bytes into an anonymous private mmap (safe for the lifetime of the InMemoryDexClassLoader).
 jobject bytes_to_direct_byte_buffer(JNIEnv *env, const uint8_t *data, uint32_t len) {
     if (!data || len == 0) return nullptr;
@@ -355,6 +410,175 @@ bool register_jni_natives(JNIEnv *env, jobject fw_classloader) {
     return true;
 }
 
+void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl) {
+    SavedBootstrapPayload local{};
+    pthread_mutex_lock(&g_saved_mutex);
+    local = g_saved_payload;
+    g_saved_payload = SavedBootstrapPayload{};
+    pthread_mutex_unlock(&g_saved_mutex);
+
+    if (!local.buf || local.len < sizeof(LspnZygiskCheckReplyHeader)) {
+        free(local.buf);
+        free(local.package_name);
+        free(local.process_name);
+        return;
+    }
+
+    LspnZygiskCheckReplyHeader reply;
+    memcpy(&reply, local.buf, sizeof(reply));
+    size_t pos = sizeof(LspnZygiskCheckReplyHeader);
+    // Skip core_dex (already loaded in lspd_bridge_bootstrap)
+    if (pos + reply.core_dex_len > local.len) {
+        free(local.buf);
+        free(local.package_name);
+        free(local.process_name);
+        return;
+    }
+    pos += reply.core_dex_len;
+
+    auto take_dex_bb = [&](uint32_t len) -> jobject {
+        if (len == 0) return nullptr;
+        if (pos + len > local.len) return nullptr;
+        jobject bb = bytes_to_direct_byte_buffer(env, local.buf + pos, len);
+        pos += len;
+        return bb;
+    };
+
+    jclass bb_cls = env->FindClass("java/nio/ByteBuffer");
+    jobject api82_bb = take_dex_bb(reply.api82_dex_len);
+    jobject api100_bb = take_dex_bb(reply.api100_dex_len);
+    jobject api102_bb = take_dex_bb(reply.api102_dex_len);
+
+    uint16_t mod_count = reply.module_count;
+    jclass str_cls = env->FindClass("java/lang/String");
+    jclass str_arr_cls = env->FindClass("[Ljava/lang/String;");
+    jclass bb_arr_cls = env->FindClass("[Ljava/nio/ByteBuffer;");
+    jobjectArray mod_pkgs = env->NewObjectArray(mod_count, str_cls, nullptr);
+    jobjectArray mod_apks = env->NewObjectArray(mod_count, str_cls, nullptr);
+    jobjectArray mod_inits = env->NewObjectArray(mod_count, str_cls, nullptr);
+    jintArray mod_apis = env->NewIntArray(mod_count);
+    jobjectArray mod_dex_arrays = env->NewObjectArray(mod_count, bb_arr_cls, nullptr);
+    jobjectArray mod_pref_groups = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
+    jobjectArray mod_pref_contents = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
+
+    jint *apis_buf = mod_count > 0 ? static_cast<jint *>(malloc(sizeof(jint) * mod_count)) : nullptr;
+
+    auto make_jstr = [&](uint32_t len) -> jstring {
+        if (pos + len > local.len) return env->NewString(nullptr, 0);
+        jstring s = utf8_to_jstring(env, local.buf + pos, len);
+        pos += len;
+        return s;
+    };
+
+    for (uint16_t i = 0; i < mod_count; ++i) {
+        if (pos + sizeof(LspnModuleDescHeader) > local.len) break;
+        LspnModuleDescHeader mh;
+        memcpy(&mh, local.buf + pos, sizeof(mh));
+        pos += sizeof(mh);
+
+        size_t need = static_cast<size_t>(mh.pkg_len) + mh.apk_path_len + mh.init_classes_len;
+        if (pos + need > local.len) break;
+
+        jstring jpkg = make_jstr(mh.pkg_len);
+        jstring japk = make_jstr(mh.apk_path_len);
+        jstring jinit = make_jstr(mh.init_classes_len);
+
+        env->SetObjectArrayElement(mod_pkgs, i, jpkg);
+        env->SetObjectArrayElement(mod_apks, i, japk);
+        env->SetObjectArrayElement(mod_inits, i, jinit);
+        env->DeleteLocalRef(jpkg);
+        env->DeleteLocalRef(japk);
+        env->DeleteLocalRef(jinit);
+
+        if (apis_buf) apis_buf[i] = static_cast<jint>(mh.api_version);
+
+        jobjectArray dex_arr = env->NewObjectArray(mh.dex_count, bb_cls, nullptr);
+        for (uint16_t d = 0; d < mh.dex_count; ++d) {
+            if (pos + 4 > local.len) break;
+            uint32_t dlen = 0;
+            memcpy(&dlen, local.buf + pos, 4);
+            pos += 4;
+            jobject dbb = take_dex_bb(dlen);
+            if (dbb) {
+                env->SetObjectArrayElement(dex_arr, d, dbb);
+                env->DeleteLocalRef(dbb);
+            }
+        }
+        env->SetObjectArrayElement(mod_dex_arrays, i, dex_arr);
+        env->DeleteLocalRef(dex_arr);
+
+        jobjectArray pg_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
+        jobjectArray pc_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
+        for (uint16_t p = 0; p < mh.pref_count; ++p) {
+            if (pos + 6 > local.len) break;
+            uint16_t glen = 0;
+            uint32_t clen = 0;
+            memcpy(&glen, local.buf + pos, 2);
+            memcpy(&clen, local.buf + pos + 2, 4);
+            pos += 6;
+            jstring jg = make_jstr(glen);
+            jstring jc = make_jstr(clen);
+            env->SetObjectArrayElement(pg_arr, p, jg);
+            env->SetObjectArrayElement(pc_arr, p, jc);
+            env->DeleteLocalRef(jg);
+            env->DeleteLocalRef(jc);
+        }
+        env->SetObjectArrayElement(mod_pref_groups, i, pg_arr);
+        env->SetObjectArrayElement(mod_pref_contents, i, pc_arr);
+        env->DeleteLocalRef(pg_arr);
+        env->DeleteLocalRef(pc_arr);
+    }
+
+    if (apis_buf) {
+        env->SetIntArrayRegion(mod_apis, 0, mod_count, apis_buf);
+        free(apis_buf);
+    }
+
+    jmethodID load_payload = env->GetStaticMethodID(
+        boot_cls,
+        "loadPayload",
+        "(Ljava/lang/ClassLoader;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;"
+        "IZLjava/lang/String;Ljava/lang/String;"
+        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;"
+        "[[Ljava/lang/String;[[Ljava/lang/String;)V");
+
+    if (load_payload) {
+        jstring jpkg_name = env->NewStringUTF(local.package_name ? local.package_name : "");
+        jstring jproc_name = env->NewStringUTF(local.process_name ? local.process_name : "");
+        env->CallStaticVoidMethod(
+            boot_cls,
+            load_payload,
+            fw_cl,
+            api82_bb,
+            api100_bb,
+            api102_bb,
+            static_cast<jint>(local.api_flags),
+            local.is_system_server ? JNI_TRUE : JNI_FALSE,
+            jpkg_name,
+            jproc_name,
+            mod_pkgs,
+            mod_apks,
+            mod_inits,
+            mod_apis,
+            mod_dex_arrays,
+            mod_pref_groups,
+            mod_pref_contents);
+        env->DeleteLocalRef(jpkg_name);
+        env->DeleteLocalRef(jproc_name);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+    } else {
+        env->ExceptionClear();
+        LOGE("Bootstrap.loadPayload signature mismatch");
+    }
+
+    free(local.buf);
+    free(local.package_name);
+    free(local.process_name);
+}
+
 }  // namespace
 
 extern "C" {
@@ -386,9 +610,6 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
 
     jclass bb_cls = env->FindClass("java/nio/ByteBuffer");
     jobject core_bb = take_dex_bb(reply.core_dex_len);
-    jobject api82_bb = take_dex_bb(reply.api82_dex_len);
-    jobject api100_bb = take_dex_bb(reply.api100_dex_len);
-    jobject api102_bb = take_dex_bb(reply.api102_dex_len);
     if (!core_bb) {
         LOGE("missing framework-core.dex bytes (len=%u)", reply.core_dex_len);
         return -3;
@@ -414,101 +635,26 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         return -6;
     }
 
-    // Parse module descriptors + inline multi-dex ByteBuffer[][] + preloaded prefs String[][][]
-    uint16_t mod_count = reply.module_count;
-    jclass str_cls = env->FindClass("java/lang/String");
-    jclass str_arr_cls = env->FindClass("[Ljava/lang/String;");
-    jclass bb_arr_cls = env->FindClass("[Ljava/nio/ByteBuffer;");
-    jobjectArray mod_pkgs = env->NewObjectArray(mod_count, str_cls, nullptr);
-    jobjectArray mod_apks = env->NewObjectArray(mod_count, str_cls, nullptr);
-    jobjectArray mod_inits = env->NewObjectArray(mod_count, str_cls, nullptr);
-    jintArray mod_apis = env->NewIntArray(mod_count);
-    jobjectArray mod_dex_arrays = env->NewObjectArray(mod_count, bb_arr_cls, nullptr);
-    jobjectArray mod_pref_groups = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
-    jobjectArray mod_pref_contents = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
-
-    jint *apis_buf = mod_count > 0 ? static_cast<jint *>(malloc(sizeof(jint) * mod_count)) : nullptr;
-
-    for (uint16_t i = 0; i < mod_count; ++i) {
-        if (pos + sizeof(LspnModuleDescHeader) > args->reply_payload_len) break;
-        LspnModuleDescHeader mh;
-        memcpy(&mh, args->reply_payload + pos, sizeof(mh));
-        pos += sizeof(mh);
-
-        size_t need = static_cast<size_t>(mh.pkg_len) + mh.apk_path_len + mh.init_classes_len;
-        if (pos + need > args->reply_payload_len) break;
-
-        auto make_jstr = [&](uint32_t len) -> jstring {
-            if (pos + len > args->reply_payload_len) return env->NewStringUTF("");
-            char *tmp = static_cast<char *>(malloc(len + 1));
-            if (!tmp) {
-                pos += len;
-                return env->NewStringUTF("");
-            }
-            memcpy(tmp, args->reply_payload + pos, len);
-            tmp[len] = '\0';
-            pos += len;
-            jstring s = env->NewStringUTF(tmp);
-            free(tmp);
-            return s;
-        };
-
-        jstring jpkg = make_jstr(mh.pkg_len);
-        jstring japk = make_jstr(mh.apk_path_len);
-        jstring jinit = make_jstr(mh.init_classes_len);
-
-        env->SetObjectArrayElement(mod_pkgs, i, jpkg);
-        env->SetObjectArrayElement(mod_apks, i, japk);
-        env->SetObjectArrayElement(mod_inits, i, jinit);
-        env->DeleteLocalRef(jpkg);
-        env->DeleteLocalRef(japk);
-        env->DeleteLocalRef(jinit);
-
-        if (apis_buf) apis_buf[i] = static_cast<jint>(mh.api_version);
-
-        jobjectArray dex_arr = env->NewObjectArray(mh.dex_count, bb_cls, nullptr);
-        for (uint16_t d = 0; d < mh.dex_count; ++d) {
-            if (pos + 4 > args->reply_payload_len) break;
-            uint32_t dlen = 0;
-            memcpy(&dlen, args->reply_payload + pos, 4);
-            pos += 4;
-            jobject dbb = take_dex_bb(dlen);
-            if (dbb) {
-                env->SetObjectArrayElement(dex_arr, d, dbb);
-                env->DeleteLocalRef(dbb);
-            }
-        }
-        env->SetObjectArrayElement(mod_dex_arrays, i, dex_arr);
-        env->DeleteLocalRef(dex_arr);
-
-        jobjectArray pg_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
-        jobjectArray pc_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
-        for (uint16_t p = 0; p < mh.pref_count; ++p) {
-            if (pos + 6 > args->reply_payload_len) break;
-            uint16_t glen = 0;
-            uint32_t clen = 0;
-            memcpy(&glen, args->reply_payload + pos, 2);
-            memcpy(&clen, args->reply_payload + pos + 2, 4);
-            pos += 6;
-            jstring jg = make_jstr(glen);
-            jstring jc = make_jstr(clen);
-            env->SetObjectArrayElement(pg_arr, p, jg);
-            env->SetObjectArrayElement(pc_arr, p, jc);
-            env->DeleteLocalRef(jg);
-            env->DeleteLocalRef(jc);
-        }
-        env->SetObjectArrayElement(mod_pref_groups, i, pg_arr);
-        env->SetObjectArrayElement(mod_pref_contents, i, pc_arr);
-        env->DeleteLocalRef(pg_arr);
-        env->DeleteLocalRef(pc_arr);
+    // Save raw reply payload in native C++ memory so ZERO module/pref Java heap allocations
+    // happen during Zygote postServerSpecialize / postAppSpecialize (prevents ART 15/16
+    // WaitForFlipFunction GC deadlock while HeapTaskDaemon is not yet started!).
+    pthread_mutex_lock(&g_saved_mutex);
+    free(g_saved_payload.buf);
+    free(g_saved_payload.package_name);
+    free(g_saved_payload.process_name);
+    g_saved_payload = SavedBootstrapPayload{};
+    g_saved_payload.buf = static_cast<uint8_t *>(malloc(args->reply_payload_len));
+    if (g_saved_payload.buf) {
+        memcpy(g_saved_payload.buf, args->reply_payload, args->reply_payload_len);
+        g_saved_payload.len = args->reply_payload_len;
     }
+    g_saved_payload.api_flags = args->api_flags;
+    g_saved_payload.is_system_server = args->is_system_server != 0;
+    g_saved_payload.package_name = strdup(args->package_name ? args->package_name : "");
+    g_saved_payload.process_name = strdup(args->process_name ? args->process_name : "");
+    pthread_mutex_unlock(&g_saved_mutex);
 
-    if (apis_buf) {
-        env->SetIntArrayRegion(mod_apis, 0, mod_count, apis_buf);
-        free(apis_buf);
-    }
-
-    // Invoke `org.lsposed.ng.core.Bootstrap.init(...)`
+    // Load `org.lsposed.ng.core.Bootstrap`, register `nativeConsumePayload`, and call lightweight `arm(...)`
     jmethodID load_class = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     jstring boot_name = env->NewStringUTF("org.lsposed.ng.core.Bootstrap");
     auto boot_cls = static_cast<jclass>(env->CallObjectMethod(fw_cl, load_class, boot_name));
@@ -519,16 +665,22 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         return -7;
     }
 
-    jmethodID boot_init = env->GetStaticMethodID(
-        boot_cls,
-        "init",
-        "(Ljava/lang/ClassLoader;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;"
-        "IZLjava/lang/String;Ljava/lang/String;"
-        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;"
-        "[[Ljava/lang/String;[[Ljava/lang/String;)V");
-    if (!boot_init) {
+    static const JNINativeMethod boot_methods[] = {
+        {"nativeConsumePayload", "(Ljava/lang/ClassLoader;)V", reinterpret_cast<void *>(native_consume_payload)},
+    };
+    if (env->RegisterNatives(boot_cls, boot_methods, 1) != 0) {
         env->ExceptionClear();
-        LOGE("Bootstrap.init signature mismatch");
+        LOGE("RegisterNatives(Bootstrap) failed");
+        return -8;
+    }
+
+    jmethodID boot_arm = env->GetStaticMethodID(
+        boot_cls,
+        "arm",
+        "(Ljava/lang/ClassLoader;IZLjava/lang/String;Ljava/lang/String;)V");
+    if (!boot_arm) {
+        env->ExceptionClear();
+        LOGE("Bootstrap.arm signature mismatch");
         return -8;
     }
 
@@ -536,22 +688,14 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     jstring jproc_name = env->NewStringUTF(args->process_name ? args->process_name : "");
     env->CallStaticVoidMethod(
         boot_cls,
-        boot_init,
+        boot_arm,
         fw_cl,
-        api82_bb,
-        api100_bb,
-        api102_bb,
         static_cast<jint>(args->api_flags),
         args->is_system_server ? JNI_TRUE : JNI_FALSE,
         jpkg_name,
-        jproc_name,
-        mod_pkgs,
-        mod_apks,
-        mod_inits,
-        mod_apis,
-        mod_dex_arrays,
-        mod_pref_groups,
-        mod_pref_contents);
+        jproc_name);
+    env->DeleteLocalRef(jpkg_name);
+    env->DeleteLocalRef(jproc_name);
 
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();

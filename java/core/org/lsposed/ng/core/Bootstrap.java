@@ -20,14 +20,16 @@ import java.util.zip.ZipFile;
 
 /**
  * Minimal core bootstrapper (`framework-core.dex`).
- * Dynamically mounts ONLY the API layers actually required by the scoped modules
- * inside isolated child `InMemoryDexClassLoader`s so API 82, API 100, API 101, and API 102
- * all coexist cleanly in the same target process without class collisions.
  *
- * Module instantiation is deferred until `ActivityThread.handleBindApplication` (apps)
- * or `SystemServer.startBootstrapServices` (system_server) — matching real LSPosed — so
- * `ActivityThread.currentActivityThread()` and `Looper.getMainLooper()` are guaranteed
- * initialized before any module `<clinit>`, `JNI_OnLoad`, `onModuleLoaded`, or `initZygote` runs.
+ * Two-phase architecture (zero GC-flip deadlock on Android 15/16/17):
+ *   Phase 1 (`arm`, inside Zygote postServerSpecialize / postAppSpecialize):
+ *     Installs ONLY a single lightweight BOOTCLASSPATH hook (`RuntimeInit.findStaticMain`
+ *     for system_server, or `ActivityThread.handleBindApplication` + `LoadedApk` for apps).
+ *     Performs ZERO module/prefs Java allocations while ART HeapTaskDaemon is stopped!
+ *   Phase 2 (`ensureModulesLoaded` -> `nativeConsumePayload` -> `loadPayload`):
+ *     Runs AFTER ART GC daemons, Binder, `services.jar` (system_server), and `ActivityThread`
+ *     are fully initialized; parses modules & preloaded prefs, mounts ONLY required API layers
+ *     (82 / 100 / 101-102) in isolated child ClassLoaders, and dispatches lifecycle callbacks.
  */
 public final class Bootstrap {
     public static final int FLAG_NEED_API_82 = 1 << 0;
@@ -82,67 +84,55 @@ public final class Bootstrap {
         void onSystemServerStarting(ClassLoader systemClassLoader);
     }
 
-    private static final class PendingState {
-        final ClassLoader coreClassLoader;
-        final ByteBuffer api82Dex;
-        final ByteBuffer api100Dex;
-        final ByteBuffer api102Dex;
-        final int apiFlags;
-        final boolean isSystemServer;
-        final String processName;
-        final List<ModuleSpec> api102Modules;
-        final List<ModuleSpec> api100Modules;
-        final List<ModuleSpec> api82Modules;
-
-        PendingState(ClassLoader coreClassLoader,
-                     ByteBuffer api82Dex,
-                     ByteBuffer api100Dex,
-                     ByteBuffer api102Dex,
-                     int apiFlags,
-                     boolean isSystemServer,
-                     String processName,
-                     List<ModuleSpec> api102Modules,
-                     List<ModuleSpec> api100Modules,
-                     List<ModuleSpec> api82Modules) {
-            this.coreClassLoader = coreClassLoader;
-            this.api82Dex = api82Dex;
-            this.api100Dex = api100Dex;
-            this.api102Dex = api102Dex;
-            this.apiFlags = apiFlags;
-            this.isSystemServer = isSystemServer;
-            this.processName = processName;
-            this.api102Modules = api102Modules;
-            this.api100Modules = api100Modules;
-            this.api82Modules = api82Modules;
-        }
-    }
-
     private static final Object LOAD_LOCK = new Object();
     private static final List<ApiLayerBridge> ACTIVE_BRIDGES = new ArrayList<>();
     private static final Set<String> DISPATCHED_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static volatile PendingState sPending = null;
+    private static volatile ClassLoader sCoreClassLoader = null;
     private static volatile boolean sModulesLoaded = false;
     private static volatile boolean sFirstPackageDispatched = false;
+    private static volatile boolean sSystemServerHooked = false;
     private static volatile boolean sSystemServerDispatched = false;
 
-    public static void init(ClassLoader coreClassLoader,
-                            ByteBuffer api82Dex,
-                            ByteBuffer api100Dex,
-                            ByteBuffer api102Dex,
-                            int apiFlags,
-                            boolean isSystemServer,
-                            String packageName,
-                            String processName,
-                            String[] modPkgs,
-                            String[] modApks,
-                            String[] modInits,
-                            int[] modApis,
-                            ByteBuffer[][] modDexBuffers,
-                            String[][] modPrefGroups,
-                            String[][] modPrefContents) {
+    private static native void nativeConsumePayload(ClassLoader coreClassLoader);
+
+    /**
+     * Phase 1: Lightweight arming inside Zygote postServerSpecialize / postAppSpecialize.
+     * Does ZERO module/pref parsing so ART GC flip never triggers before HeapTaskDaemon starts.
+     */
+    public static void arm(ClassLoader coreClassLoader,
+                           int apiFlags,
+                           boolean isSystemServer,
+                           String packageName,
+                           String processName) {
+        sCoreClassLoader = coreClassLoader;
         IpcBridge.setProcessName(processName);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 
+        if (isSystemServer) {
+            installSystemServerEntryHook();
+        } else {
+            installAppBootstrapHooks();
+        }
+    }
+
+    /**
+     * Phase 2: Invoked by `nativeConsumePayload` after ART daemons & runtime are fully alive.
+     */
+    public static void loadPayload(ClassLoader coreClassLoader,
+                                   ByteBuffer api82Dex,
+                                   ByteBuffer api100Dex,
+                                   ByteBuffer api102Dex,
+                                   int apiFlags,
+                                   boolean isSystemServer,
+                                   String packageName,
+                                   String processName,
+                                   String[] modPkgs,
+                                   String[] modApks,
+                                   String[] modInits,
+                                   int[] modApis,
+                                   ByteBuffer[][] modDexBuffers,
+                                   String[][] modPrefGroups,
+                                   String[][] modPrefContents) {
         List<ModuleSpec> api102Modules = new ArrayList<>();
         List<ModuleSpec> api100Modules = new ArrayList<>();
         List<ModuleSpec> api82Modules = new ArrayList<>();
@@ -169,30 +159,40 @@ public final class Bootstrap {
             }
         }
 
-        if (api102Modules.isEmpty() && api100Modules.isEmpty() && api82Modules.isEmpty()) {
-            return;
+        if ((apiFlags & FLAG_NEED_API_102) != 0 && api102Dex != null && !api102Modules.isEmpty()) {
+            ClassLoader cl102 = new InMemoryDexClassLoader(api102Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl102);
+            ApiLayerBridge bridge = instantiateBridge(cl102, "org.lsposed.ng.api102.ModernModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl102, isSystemServer, processName, api102Modules);
+                ACTIVE_BRIDGES.add(bridge);
+            }
         }
 
-        sPending = new PendingState(
-                coreClassLoader,
-                api82Dex,
-                api100Dex,
-                api102Dex,
-                apiFlags,
-                isSystemServer,
-                processName,
-                api102Modules,
-                api100Modules,
-                api82Modules);
-
-        if (isSystemServer) {
-            installSystemServerHook();
-        } else {
-            installAppBootstrapHooks();
+        if ((apiFlags & FLAG_NEED_API_100) != 0 && api100Dex != null && !api100Modules.isEmpty()) {
+            ClassLoader cl100 = new InMemoryDexClassLoader(api100Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl100);
+            ApiLayerBridge bridge = instantiateBridge(cl100, "org.lsposed.ng.api100.Api100ModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl100, isSystemServer, processName, api100Modules);
+                ACTIVE_BRIDGES.add(bridge);
+            }
         }
+
+        if ((apiFlags & FLAG_NEED_API_82) != 0 && api82Dex != null && !api82Modules.isEmpty()) {
+            ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl82);
+            ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
+            if (bridge != null) {
+                bridge.loadModules(cl82, isSystemServer, processName, api82Modules);
+                ACTIVE_BRIDGES.add(bridge);
+            }
+        }
+
         IpcBridge.sendLog(4, "LSPosed-NG",
-                "Bootstrap armed in " + processName
-                        + " (api102=" + api102Modules.size()
+                "Modules loaded in " + processName
+                        + " (bridges=" + ACTIVE_BRIDGES.size()
+                        + ", api102=" + api102Modules.size()
                         + ", api100=" + api100Modules.size()
                         + ", api82=" + api82Modules.size() + ")");
     }
@@ -202,42 +202,15 @@ public final class Bootstrap {
         synchronized (LOAD_LOCK) {
             if (sModulesLoaded) return;
             sModulesLoaded = true;
-            PendingState st = sPending;
-            sPending = null;
-            if (st == null) return;
-
-            if ((st.apiFlags & FLAG_NEED_API_102) != 0 && st.api102Dex != null && !st.api102Modules.isEmpty()) {
-                ClassLoader cl102 = new InMemoryDexClassLoader(st.api102Dex, st.coreClassLoader);
-                HookBridge.trustClassLoader(cl102);
-                ApiLayerBridge bridge = instantiateBridge(cl102, "org.lsposed.ng.api102.ModernModuleLoader");
-                if (bridge != null) {
-                    bridge.loadModules(cl102, st.isSystemServer, st.processName, st.api102Modules);
-                    ACTIVE_BRIDGES.add(bridge);
+            ClassLoader cl = sCoreClassLoader;
+            if (cl != null) {
+                try {
+                    nativeConsumePayload(cl);
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG",
+                            "nativeConsumePayload failed:\n" + Log.getStackTraceString(t));
                 }
             }
-
-            if ((st.apiFlags & FLAG_NEED_API_100) != 0 && st.api100Dex != null && !st.api100Modules.isEmpty()) {
-                ClassLoader cl100 = new InMemoryDexClassLoader(st.api100Dex, st.coreClassLoader);
-                HookBridge.trustClassLoader(cl100);
-                ApiLayerBridge bridge = instantiateBridge(cl100, "org.lsposed.ng.api100.Api100ModuleLoader");
-                if (bridge != null) {
-                    bridge.loadModules(cl100, st.isSystemServer, st.processName, st.api100Modules);
-                    ACTIVE_BRIDGES.add(bridge);
-                }
-            }
-
-            if ((st.apiFlags & FLAG_NEED_API_82) != 0 && st.api82Dex != null && !st.api82Modules.isEmpty()) {
-                ClassLoader cl82 = new InMemoryDexClassLoader(st.api82Dex, st.coreClassLoader);
-                HookBridge.trustClassLoader(cl82);
-                ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
-                if (bridge != null) {
-                    bridge.loadModules(cl82, st.isSystemServer, st.processName, st.api82Modules);
-                    ACTIVE_BRIDGES.add(bridge);
-                }
-            }
-
-            IpcBridge.sendLog(4, "LSPosed-NG",
-                    "Modules loaded in " + st.processName + " (activeBridges=" + ACTIVE_BRIDGES.size() + ")");
         }
     }
 
@@ -327,37 +300,60 @@ public final class Bootstrap {
         }
     }
 
-    private static void installSystemServerHook() {
+    /**
+     * In postServerSpecialize, `services.jar` (`com.android.server.SystemServer`) is NOT loaded yet,
+     * and ART GC daemons are NOT running yet. Hook `RuntimeInit.findStaticMain` (in BOOTCLASSPATH),
+     * which fires AFTER `ZygoteInit.nativeZygoteInit()` with `classLoader = systemServerClassLoader`!
+     */
+    private static void installSystemServerEntryHook() {
         try {
-            Class<?> ss = Class.forName("com.android.server.SystemServer");
-            Method target = null;
-            for (Method m : ss.getDeclaredMethods()) {
-                if ("startBootstrapServices".equals(m.getName())) {
-                    target = m;
-                    break;
+            Class<?> rtInit = Class.forName("com.android.internal.os.RuntimeInit");
+            for (Method m : rtInit.getDeclaredMethods()) {
+                if ("findStaticMain".equals(m.getName())) {
+                    HookBridge.registerHook(m, "lspd-ng:runtime-init", Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                Object[] args = chain.getArgsArray();
+                                if (!sSystemServerHooked && args.length >= 3
+                                        && "com.android.server.SystemServer".equals(args[0])
+                                        && args[2] instanceof ClassLoader) {
+                                    sSystemServerHooked = true;
+                                    hookStartBootstrapServices((ClassLoader) args[2]);
+                                }
+                                return chain.proceed();
+                            });
+                    return;
                 }
             }
-            if (target != null) {
-                HookBridge.registerHook(target, "lspd-ng:system-server", Integer.MAX_VALUE,
-                        HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
-                            ensureModulesLoaded();
-                            dispatchSystemServer(ss.getClassLoader());
-                            return chain.proceed();
-                        });
-                return;
+        } catch (Throwable t) {
+            IpcBridge.sendLog(6, "LSPosed-NG", "Failed to hook RuntimeInit.findStaticMain: " + t);
+        }
+    }
+
+    private static void hookStartBootstrapServices(ClassLoader sysCl) {
+        try {
+            Class<?> ss = sysCl.loadClass("com.android.server.SystemServer");
+            for (Method m : ss.getDeclaredMethods()) {
+                if ("startBootstrapServices".equals(m.getName())) {
+                    HookBridge.registerHook(m, "lspd-ng:system-server", Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                ensureModulesLoaded();
+                                dispatchSystemServer(sysCl);
+                                return chain.proceed();
+                            });
+                    IpcBridge.sendLog(4, "LSPosed-NG", "Armed SystemServer.startBootstrapServices hook");
+                    return;
+                }
             }
         } catch (Throwable t) {
-            IpcBridge.sendLog(5, "LSPosed-NG", "SystemServer hook fallback: " + t);
+            IpcBridge.sendLog(6, "LSPosed-NG", "hookStartBootstrapServices error:\n" + Log.getStackTraceString(t));
         }
-        ensureModulesLoaded();
-        dispatchSystemServer(ClassLoader.getSystemClassLoader());
     }
 
     private static void dispatchSystemServer(ClassLoader fallback) {
         if (sSystemServerDispatched) return;
         sSystemServerDispatched = true;
-        ClassLoader sysCl = Thread.currentThread().getContextClassLoader();
-        if (sysCl == null) sysCl = fallback;
+        ClassLoader sysCl = fallback != null ? fallback : Thread.currentThread().getContextClassLoader();
+        if (sysCl == null) sysCl = ClassLoader.getSystemClassLoader();
         IpcBridge.sendLog(4, "LSPosed-NG", "Dispatching onSystemServerStarting to " + ACTIVE_BRIDGES.size() + " bridges");
         for (ApiLayerBridge b : ACTIVE_BRIDGES) {
             b.onSystemServerStarting(sysCl);
@@ -365,7 +361,6 @@ public final class Bootstrap {
     }
 
     private static void installAppBootstrapHooks() {
-        // 1. Hook ActivityThread.handleBindApplication so modules load AFTER ActivityThread & MainLooper exist
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             for (Method m : atCls.getDeclaredMethods()) {
@@ -382,7 +377,6 @@ public final class Bootstrap {
             IpcBridge.sendLog(5, "LSPosed-NG", "ActivityThread.handleBindApplication hook skipped: " + t);
         }
 
-        // 2. Hook LoadedApk.createOrUpdateClassLoaderLocked to dispatch onPackageLoaded / onPackageReady / handleLoadPackage
         try {
             Class<?> loadedApkCls = Class.forName("android.app.LoadedApk");
             for (Method m : loadedApkCls.getDeclaredMethods()) {
