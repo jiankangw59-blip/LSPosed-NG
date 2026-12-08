@@ -371,6 +371,55 @@ impl ConfigDb {
         Ok(c.max(0) as usize)
     }
 
+    pub fn list_remote_pref_groups(
+        &self,
+        module_pkg: &str,
+        user_id: i32,
+    ) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT group_name FROM module_configs WHERE module_pkg_name = ?1 AND user_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![module_pkg, user_id], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Reads LSPosed v2.x `misc_path` (e.g. `/data/misc/apexdata/<uuid>`) from `lspd_configs`.
+    /// Original LSPosed stores it as a Java `ObjectOutputStream` `TC_STRING` (`\xac\xed\x00\x05\x74<u16_be_len><utf8>`).
+    pub fn get_misc_path(&self) -> Option<String> {
+        let blob: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT data FROM lspd_configs WHERE key_name = 'misc_path'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        if blob.len() >= 7
+            && blob[0] == 0xAC
+            && blob[1] == 0xED
+            && blob[2] == 0x00
+            && blob[3] == 0x05
+            && blob[4] == 0x74
+        {
+            let slen = u16::from_be_bytes([blob[5], blob[6]]) as usize;
+            if 7 + slen <= blob.len() {
+                if let Ok(s) = std::str::from_utf8(&blob[7..7 + slen]) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+        let s = String::from_utf8_lossy(&blob).trim().to_string();
+        if s.starts_with('/') {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
     pub fn get_remote_prefs(
         &self,
         module_pkg: &str,

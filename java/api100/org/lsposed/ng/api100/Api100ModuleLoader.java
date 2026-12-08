@@ -33,12 +33,20 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
                 };
 
         for (Bootstrap.ModuleSpec spec : modules) {
+            ClassLoader modCl;
+            Api100XposedImpl impl;
             try {
-                ClassLoader modCl = Bootstrap.createModuleClassLoader(
+                modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, api100ClassLoader);
-
-                Api100XposedImpl impl = new Api100XposedImpl(spec.packageName, spec.apkPath);
-                for (String clsName : spec.initClasses) {
+                impl = new Api100XposedImpl(spec.packageName, spec.apkPath);
+            } catch (Throwable t) {
+                IpcBridge.sendLog(6, "LSPosed-NG",
+                        "Failed to create ClassLoader for API 100 module " + spec.packageName + ":\n"
+                                + android.util.Log.getStackTraceString(t));
+                continue;
+            }
+            for (String clsName : spec.initClasses) {
+                try {
                     Class<?> entryCls = modCl.loadClass(clsName);
                     if (!XposedModule.class.isAssignableFrom(entryCls)) {
                         continue;
@@ -48,10 +56,13 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
                     ctor.setAccessible(true);
                     XposedModule mod = (XposedModule) ctor.newInstance(impl, loadedParam);
                     loadedModules.add(mod);
+                    IpcBridge.sendLog(4, "LSPosed-NG",
+                            "Loaded API 100 module " + spec.packageName + " (" + clsName + ")");
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG",
+                            "Failed to load API 100 entry " + spec.packageName + "/" + clsName + ":\n"
+                                    + android.util.Log.getStackTraceString(t));
                 }
-            } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG",
-                        "Failed to load API 100 module " + spec.packageName + ": " + t);
             }
         }
     }
@@ -81,7 +92,7 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 mod.onPackageLoaded(param);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "API 100 onPackageLoaded error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "API 100 onPackageLoaded error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }
@@ -93,7 +104,7 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 mod.onSystemServerLoaded(param);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "API 100 onSystemServerLoaded error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "API 100 onSystemServerLoaded error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }

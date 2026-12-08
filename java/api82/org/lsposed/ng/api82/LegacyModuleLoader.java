@@ -29,13 +29,22 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
         this.processName = processName;
 
         for (Bootstrap.ModuleSpec spec : modules) {
+            ClassLoader modCl;
             try {
-                ClassLoader modCl = Bootstrap.createModuleClassLoader(
+                modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, frameworkClassLoader);
-
-                for (String clsName : spec.initClasses) {
+            } catch (Throwable t) {
+                IpcBridge.sendLog(6, "LSPosed-NG",
+                        "Failed to create ClassLoader for API 82 module " + spec.packageName + ":\n"
+                                + android.util.Log.getStackTraceString(t));
+                continue;
+            }
+            for (String clsName : spec.initClasses) {
+                try {
                     Class<?> cls = modCl.loadClass(clsName);
-                    Object instance = cls.getDeclaredConstructor().newInstance();
+                    java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+                    ctor.setAccessible(true);
+                    Object instance = ctor.newInstance();
                     if (instance instanceof IXposedHookZygoteInit) {
                         IXposedHookZygoteInit.StartupParam sp = new IXposedHookZygoteInit.StartupParam();
                         sp.modulePath = spec.apkPath;
@@ -45,10 +54,13 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
                     if (instance instanceof IXposedHookLoadPackage) {
                         loadPackageHooks.add((IXposedHookLoadPackage) instance);
                     }
+                    IpcBridge.sendLog(4, "LSPosed-NG",
+                            "Loaded API 82 module " + spec.packageName + " (" + clsName + ")");
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG",
+                            "Failed to load API 82 entry " + spec.packageName + "/" + clsName + ":\n"
+                                    + android.util.Log.getStackTraceString(t));
                 }
-            } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG",
-                        "Failed to load API 82 module " + spec.packageName + ": " + t);
             }
         }
     }
@@ -78,7 +90,7 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 hook.handleLoadPackage(lpp);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "Legacy handleLoadPackage error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "Legacy handleLoadPackage error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }
@@ -96,7 +108,7 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 hook.handleLoadPackage(lpp);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "Legacy system_server hook error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "Legacy system_server hook error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }

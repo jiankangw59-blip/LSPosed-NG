@@ -7,7 +7,7 @@ use std::io;
 /// 4-byte ASCII magic: "LSPN" (LSPosed-NG)
 pub const FRAME_MAGIC: u32 = 0x4C53_504E;
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const MAX_FRAME_PAYLOAD: usize = 48 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: usize = 96 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 16;
 
 /// Default runtime Unix Domain Socket path (created by `lspd`).
@@ -229,6 +229,14 @@ impl ZygiskCheckRequest {
     }
 }
 
+/// Preloaded preference entry (pref group name -> raw Android SharedPreferences XML or JSON).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreloadedPrefBlob {
+    pub group_name: String,
+    /// Raw Android `shared_prefs/<group>.xml` content (or JSON fallback from SQLite `module_configs`).
+    pub content: String,
+}
+
 /// Compact module payload sent inside `ZygiskCheckReply` (zero SCM_RIGHTS needed!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectedModuleDescriptor {
@@ -242,6 +250,9 @@ pub struct InjectedModuleDescriptor {
     pub init_classes: String,
     /// Extracted raw `classes*.dex` blobs from the module APK (loaded purely via InMemoryDexClassLoader).
     pub dex_blobs: Vec<Vec<u8>>,
+    /// Preloaded preferences (from module `shared_prefs/*.xml` + SQLite `module_configs`) so
+    /// `XSharedPreferences` and `getRemotePreferences` work 100% under SUSFS + Android 16 SELinux!
+    pub prefs: Vec<PreloadedPrefBlob>,
 }
 
 /// Binary Zygisk check reply returned by Rust `lspd`.
@@ -299,6 +310,7 @@ impl ZygiskCheckReply {
             out.extend_from_slice(&m.api_version.to_le_bytes());
             out.extend_from_slice(&m.flags.to_le_bytes());
             out.extend_from_slice(&(m.dex_blobs.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(m.prefs.len() as u16).to_le_bytes());
             out.extend_from_slice(&(pkg.len() as u16).to_le_bytes());
             out.extend_from_slice(&(apk.len() as u16).to_le_bytes());
             out.extend_from_slice(&(init.len() as u16).to_le_bytes());
@@ -308,6 +320,14 @@ impl ZygiskCheckReply {
             for dex in &m.dex_blobs {
                 out.extend_from_slice(&(dex.len() as u32).to_le_bytes());
                 out.extend_from_slice(dex);
+            }
+            for pref in &m.prefs {
+                let g = pref.group_name.as_bytes();
+                let c = pref.content.as_bytes();
+                out.extend_from_slice(&(g.len() as u16).to_le_bytes());
+                out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                out.extend_from_slice(g);
+                out.extend_from_slice(c);
             }
         }
         out
@@ -345,7 +365,7 @@ impl ZygiskCheckReply {
 
         let mut modules = Vec::with_capacity(mod_count);
         for _ in 0..mod_count {
-            if buf.len() < pos + 12 {
+            if buf.len() < pos + 14 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "module descriptor truncated",
@@ -354,10 +374,11 @@ impl ZygiskCheckReply {
             let api_version = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
             let flags = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
             let dex_count = u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]) as usize;
-            let pkg_len = u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize;
-            let apk_len = u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
-            let init_len = u16::from_le_bytes([buf[pos + 10], buf[pos + 11]]) as usize;
-            pos += 12;
+            let pref_count = u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize;
+            let pkg_len = u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+            let apk_len = u16::from_le_bytes([buf[pos + 10], buf[pos + 11]]) as usize;
+            let init_len = u16::from_le_bytes([buf[pos + 12], buf[pos + 13]]) as usize;
+            pos += 14;
             if buf.len() < pos + pkg_len + apk_len + init_len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -381,6 +402,22 @@ impl ZygiskCheckReply {
                 pos += 4;
                 dex_blobs.push(take_blob(buf, &mut pos, dlen)?);
             }
+            let mut prefs = Vec::with_capacity(pref_count);
+            for _ in 0..pref_count {
+                if buf.len() < pos + 6 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pref hdr truncated"));
+                }
+                let glen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+                let clen =
+                    u32::from_le_bytes([buf[pos + 2], buf[pos + 3], buf[pos + 4], buf[pos + 5]]) as usize;
+                pos += 6;
+                let gbytes = take_blob(buf, &mut pos, glen)?;
+                let cbytes = take_blob(buf, &mut pos, clen)?;
+                prefs.push(PreloadedPrefBlob {
+                    group_name: String::from_utf8_lossy(&gbytes).into_owned(),
+                    content: String::from_utf8_lossy(&cbytes).into_owned(),
+                });
+            }
             modules.push(InjectedModuleDescriptor {
                 api_version,
                 flags,
@@ -388,6 +425,7 @@ impl ZygiskCheckReply {
                 apk_path,
                 init_classes,
                 dex_blobs,
+                prefs,
             });
         }
         Ok(Self {
@@ -646,6 +684,10 @@ mod tests {
                 apk_path: "/data/app/base.apk".into(),
                 init_classes: "io.example.mod.Entry".into(),
                 dex_blobs: vec![b"dex\n035\0mod".to_vec()],
+                prefs: vec![PreloadedPrefBlob {
+                    group_name: "ModulePrefs".into(),
+                    content: "<map><boolean name=\"enabled\" value=\"true\"/></map>".into(),
+                }],
             }],
         };
         let rep_dec = ZygiskCheckReply::decode(&rep.encode()).unwrap();

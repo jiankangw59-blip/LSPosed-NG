@@ -32,24 +32,43 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
                 };
 
         for (Bootstrap.ModuleSpec spec : modules) {
+            ClassLoader modCl;
+            ModernXposedImpl impl;
             try {
-                ClassLoader modCl = Bootstrap.createModuleClassLoader(
+                modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, frameworkClassLoader);
-
-                ModernXposedImpl impl = new ModernXposedImpl(spec.packageName, spec.apkPath);
-                for (String clsName : spec.initClasses) {
+                impl = new ModernXposedImpl(spec.packageName, spec.apkPath);
+            } catch (Throwable t) {
+                IpcBridge.sendLog(6, "LSPosed-NG",
+                        "Failed to create ClassLoader for API 102 module " + spec.packageName + ":\n"
+                                + android.util.Log.getStackTraceString(t));
+                continue;
+            }
+            for (String clsName : spec.initClasses) {
+                try {
                     Class<?> entryCls = modCl.loadClass(clsName);
                     if (!XposedModule.class.isAssignableFrom(entryCls)) {
                         continue;
                     }
-                    XposedModule mod = (XposedModule) entryCls.getDeclaredConstructor().newInstance();
+                    java.lang.reflect.Constructor<?> ctor;
+                    try {
+                        ctor = entryCls.getDeclaredConstructor();
+                    } catch (NoSuchMethodException ignored) {
+                        // Module may list both API 100 (2-arg) and API 101/102 (0-arg) entries (e.g. ShortX)
+                        continue;
+                    }
+                    ctor.setAccessible(true);
+                    XposedModule mod = (XposedModule) ctor.newInstance();
                     mod.attachFramework(impl, impl::unhookAll);
                     mod.onModuleLoaded(loadedParam);
                     loadedModules.add(mod);
+                    IpcBridge.sendLog(4, "LSPosed-NG",
+                            "Loaded API 102 module " + spec.packageName + " (" + clsName + ")");
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG",
+                            "Failed to load API 102 entry " + spec.packageName + "/" + clsName + ":\n"
+                                    + android.util.Log.getStackTraceString(t));
                 }
-            } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG",
-                        "Failed to load API 102 module " + spec.packageName + ": " + t);
             }
         }
     }
@@ -70,7 +89,7 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 mod.onPackageLoaded(param);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "onPackageLoaded error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "onPackageLoaded error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }
@@ -94,7 +113,7 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 mod.onPackageReady(param);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "onPackageReady error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "onPackageReady error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }
@@ -106,7 +125,7 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 mod.onSystemServerStarting(param);
             } catch (Throwable t) {
-                IpcBridge.sendLog(6, "LSPosed-NG", "onSystemServerStarting error: " + t);
+                IpcBridge.sendLog(6, "LSPosed-NG", "onSystemServerStarting error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
     }

@@ -8,9 +8,9 @@ use crate::db::ConfigDb;
 use crate::memfd::MemfdCache;
 use lspd_protocol::{
     api_flags, CtlRequest, CtlResponse, DaemonSettings, DaemonStatus, HookDebugEntry,
-    InjectedModuleDescriptor, LogEntry, ModuleSummary, TargetAbi, ZygiskCheckReply,
-    ZygiskCheckRequest, FRAMEWORK_API_VERSION, FRAMEWORK_NAME, FRAMEWORK_VERSION,
-    FRAMEWORK_VERSION_CODE,
+    InjectedModuleDescriptor, LogEntry, ModuleSummary, PreloadedPrefBlob, TargetAbi,
+    ZygiskCheckReply, ZygiskCheckRequest, FRAMEWORK_API_VERSION, FRAMEWORK_NAME,
+    FRAMEWORK_VERSION, FRAMEWORK_VERSION_CODE,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -185,11 +185,19 @@ impl DaemonState {
         // Collect module metadata and determine exact API layers needed (82 vs 100–102)
         let mut resolved = Vec::with_capacity(matched.len());
         for row in matched {
-            let meta = guard
-                .module_meta
-                .get(&row.module_pkg_name)
-                .cloned()
-                .or_else(|| inspect_module_apk(&row.module_pkg_name, Path::new(&row.apk_path)));
+            let meta = if let Some(cached) = guard.module_meta.get(&row.module_pkg_name).cloned() {
+                Some(cached)
+            } else if let Some(parsed) =
+                inspect_module_apk(&row.module_pkg_name, Path::new(&row.apk_path))
+            {
+                // Cache freshly parsed metadata (important for incfs APKs mounted after post-fs-data)
+                guard
+                    .module_meta
+                    .insert(row.module_pkg_name.clone(), parsed.clone());
+                Some(parsed)
+            } else {
+                None
+            };
 
             let (api_ver, mod_flags, init_classes) = if let Some(m) = meta {
                 let mut mf = 0u16;
@@ -247,13 +255,59 @@ impl DaemonState {
             Vec::new()
         };
 
-        // Release mutex BEFORE extracting APK DEX blobs on demand so lspd stays
-        // non-blocking and keeps RSS pinned around ~6-8 MB (never caching 300 MB of module DEXes!).
+        // Release mutex BEFORE reading module shared_prefs / small DEX blobs on demand
+        // so lspd stays non-blocking and keeps RSS pinned around ~6-8 MB.
+        // Encode SQLite `module_configs` Java-serialized BLOBs losslessly as base64 inside
+        // `{"__lspn_jser__":{...}}` so RemotePreferences deserializes exact Java types!
+        let misc_path = guard.db.get_misc_path();
+        let mut sqlite_prefs: HashMap<String, Vec<PreloadedPrefBlob>> = HashMap::new();
+        for (row, _, _, _) in &resolved {
+            if let Ok(groups) = guard.db.list_remote_pref_groups(&row.module_pkg_name, user_id) {
+                let mut list = Vec::new();
+                for g in groups {
+                    if let Ok(map) = guard.db.get_remote_prefs(&row.module_pkg_name, user_id, &g) {
+                        if let Some(encoded) = encode_jser_pref_map(&map) {
+                            list.push(PreloadedPrefBlob {
+                                group_name: g,
+                                content: encoded,
+                            });
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    sqlite_prefs.insert(row.module_pkg_name.clone(), list);
+                }
+            }
+        }
         drop(guard);
 
         let mut descriptors = Vec::with_capacity(resolved.len());
+        let mut total_inline_dex_bytes = 0usize;
+        const MAX_INLINE_DEX_PER_MOD: usize = 2 * 1024 * 1024;
+        const MAX_INLINE_DEX_TOTAL: usize = 6 * 1024 * 1024;
+
         for (row, api_version, mod_flags, init_classes) in resolved {
-            let dex_blobs = extract_apk_dex_blobs(Path::new(&row.apk_path));
+            let mut dex_blobs = Vec::new();
+            if total_inline_dex_bytes < MAX_INLINE_DEX_TOTAL {
+                if let Ok(meta) = std::fs::metadata(&row.apk_path) {
+                    if (meta.len() as usize) <= MAX_INLINE_DEX_PER_MOD {
+                        let extracted = extract_apk_dex_blobs(Path::new(&row.apk_path));
+                        let sum: usize = extracted.iter().map(Vec::len).sum();
+                        if sum <= MAX_INLINE_DEX_PER_MOD && total_inline_dex_bytes + sum <= MAX_INLINE_DEX_TOTAL {
+                            total_inline_dex_bytes += sum;
+                            dex_blobs = extracted;
+                        }
+                    }
+                }
+            }
+
+            // Collect XML prefs (<misc_path>/prefs/<mod>/ first, then /data/user/...)
+            // AND append SQLite `module_configs` blobs so both sources merge cleanly in Java!
+            let mut prefs = collect_module_prefs(&row.module_pkg_name, user_id, misc_path.as_deref());
+            if let Some(db_prefs) = sqlite_prefs.remove(&row.module_pkg_name) {
+                prefs.extend(db_prefs);
+            }
+
             descriptors.push(InjectedModuleDescriptor {
                 api_version,
                 flags: mod_flags,
@@ -261,6 +315,7 @@ impl DaemonState {
                 apk_path: row.apk_path,
                 init_classes,
                 dex_blobs,
+                prefs,
             });
         }
 
@@ -288,12 +343,9 @@ impl DaemonState {
             .db
             .get_remote_prefs(module_pkg, user_id, group)
             .unwrap_or_default();
-        // Encode as JSON map of key -> base64/utf8 string for simple Java deserialization
-        let mut json_map = serde_json::Map::new();
-        for (k, v) in map {
-            json_map.insert(k, serde_json::Value::String(String::from_utf8_lossy(&v).into_owned()));
-        }
-        serde_json::to_vec(&json_map).unwrap_or_else(|_| b"{}".to_vec())
+        encode_jser_pref_map(&map)
+            .map(String::into_bytes)
+            .unwrap_or_else(|| b"{}".to_vec())
     }
 
     pub fn remote_files_dir(&self, module_pkg: &str) -> PathBuf {
@@ -612,6 +664,100 @@ fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) -> HashMa
         }
     }
     dex_map
+}
+
+/// Encode SQLite `module_configs` raw BLOBs (Java `ObjectOutputStream` bytes) losslessly
+/// into a tagged JSON envelope so Java `RemotePreferences` restores exact native types.
+fn encode_jser_pref_map(map: &HashMap<String, Vec<u8>>) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut inner = serde_json::Map::new();
+    for (k, v) in map {
+        inner.insert(k.clone(), serde_json::Value::String(b64_encode(v)));
+    }
+    let mut outer = serde_json::Map::new();
+    outer.insert("__lspn_jser__".to_string(), serde_json::Value::Object(inner));
+    serde_json::to_string(&outer).ok()
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Collect all Android `shared_prefs/*.xml` files for `module_pkg` as root:
+///   1. Original LSPosed `misc_path/prefs/<module_pkg>/*.xml` (MODE_WORLD_READABLE prefs!)
+///   2. `/data/user/<uid>/<module_pkg>/shared_prefs/*.xml`
+///   3. `/data/user_de/<uid>/<module_pkg>/shared_prefs/*.xml`
+///   4. `/data/data/<module_pkg>/shared_prefs/*.xml`
+fn collect_module_prefs(
+    module_pkg: &str,
+    user_id: i32,
+    misc_path: Option<&str>,
+) -> Vec<PreloadedPrefBlob> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(mp) = misc_path {
+        dirs.push(format!("{mp}/prefs/{module_pkg}"));
+    }
+    dirs.push(format!("/data/user/{user_id}/{module_pkg}/shared_prefs"));
+    dirs.push(format!("/data/user_de/{user_id}/{module_pkg}/shared_prefs"));
+    dirs.push(format!("/data/data/{module_pkg}/shared_prefs"));
+    for dir_str in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir_str) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".xml") {
+                continue;
+            }
+            let group = fname.trim_end_matches(".xml").to_string();
+            if !seen.insert(group.clone()) {
+                continue;
+            }
+            // Cap individual pref XML at 512 KiB to avoid bloat
+            if let Ok(meta) = path.metadata() {
+                if meta.len() > 512 * 1024 {
+                    continue;
+                }
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                out.push(PreloadedPrefBlob {
+                    group_name: group,
+                    content,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn read_prop(name: &str) -> String {

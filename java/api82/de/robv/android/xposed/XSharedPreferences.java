@@ -7,6 +7,7 @@ import java.util.Set;
 import org.lsposed.ng.core.RemotePreferences;
 
 public class XSharedPreferences implements SharedPreferences {
+    private final File file;
     private final String packageName;
     private final String prefName;
     private volatile RemotePreferences delegate;
@@ -16,15 +17,37 @@ public class XSharedPreferences implements SharedPreferences {
     }
 
     public XSharedPreferences(String packageName, String prefFileName) {
-        this.packageName = packageName;
-        this.prefName = prefFileName;
+        this.packageName = packageName != null ? packageName : "";
+        this.prefName = prefFileName != null ? prefFileName.replace(".xml", "") : "default";
+        this.file = new File("/data/user/0/" + this.packageName + "/shared_prefs/" + this.prefName + ".xml");
         reload();
     }
 
     public XSharedPreferences(File prefFile) {
-        this.packageName = prefFile != null ? prefFile.getParent() : "";
+        this.file = prefFile;
+        this.packageName = extractPackageName(prefFile);
         this.prefName = prefFile != null ? prefFile.getName().replace(".xml", "") : "default";
         reload();
+    }
+
+    private static String extractPackageName(File prefFile) {
+        if (prefFile == null) return "";
+        File parent = prefFile.getParentFile();
+        if (parent == null) return "";
+        String parentName = parent.getName();
+        if ("shared_prefs".equals(parentName)) {
+            File grand = parent.getParentFile();
+            return grand != null ? grand.getName() : "";
+        }
+        return parentName;
+    }
+
+    public File getFile() {
+        return file;
+    }
+
+    public boolean hasFileChanged() {
+        return false;
     }
 
     public void reload() {

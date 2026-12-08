@@ -16,7 +16,7 @@ import org.lsposed.ng.core.IpcBridge;
  * Loaded ON DEMAND only when an API 82 module targets this process.
  */
 public final class XposedBridge {
-    public static final ClassLoader BOOTCLASSLOADER = ClassLoader.getSystemClassLoader();
+    public static final ClassLoader BOOTCLASSLOADER = Object.class.getClassLoader();
     public static final int XPOSED_BRIDGE_VERSION = 93;
 
     private XposedBridge() {}
@@ -120,5 +120,9 @@ public final class XposedBridge {
         } catch (Throwable t) {
             throw new InvocationTargetException(t);
         }
+    }
+
+    public static boolean deoptimizeMethod(Member method) {
+        return (method instanceof Executable) && HookBridge.deoptimizeMethod((Executable) method);
     }
 }

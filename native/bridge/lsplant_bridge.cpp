@@ -414,15 +414,18 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         return -6;
     }
 
-    // Parse module descriptors + inline multi-dex ByteBuffer[][]
+    // Parse module descriptors + inline multi-dex ByteBuffer[][] + preloaded prefs String[][][]
     uint16_t mod_count = reply.module_count;
     jclass str_cls = env->FindClass("java/lang/String");
+    jclass str_arr_cls = env->FindClass("[Ljava/lang/String;");
     jclass bb_arr_cls = env->FindClass("[Ljava/nio/ByteBuffer;");
     jobjectArray mod_pkgs = env->NewObjectArray(mod_count, str_cls, nullptr);
     jobjectArray mod_apks = env->NewObjectArray(mod_count, str_cls, nullptr);
     jobjectArray mod_inits = env->NewObjectArray(mod_count, str_cls, nullptr);
     jintArray mod_apis = env->NewIntArray(mod_count);
     jobjectArray mod_dex_arrays = env->NewObjectArray(mod_count, bb_arr_cls, nullptr);
+    jobjectArray mod_pref_groups = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
+    jobjectArray mod_pref_contents = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
 
     jint *apis_buf = mod_count > 0 ? static_cast<jint *>(malloc(sizeof(jint) * mod_count)) : nullptr;
 
@@ -435,9 +438,13 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         size_t need = static_cast<size_t>(mh.pkg_len) + mh.apk_path_len + mh.init_classes_len;
         if (pos + need > args->reply_payload_len) break;
 
-        auto make_jstr = [&](uint16_t len) -> jstring {
+        auto make_jstr = [&](uint32_t len) -> jstring {
+            if (pos + len > args->reply_payload_len) return env->NewStringUTF("");
             char *tmp = static_cast<char *>(malloc(len + 1));
-            if (!tmp) return env->NewStringUTF("");
+            if (!tmp) {
+                pos += len;
+                return env->NewStringUTF("");
+            }
             memcpy(tmp, args->reply_payload + pos, len);
             tmp[len] = '\0';
             pos += len;
@@ -473,6 +480,27 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         }
         env->SetObjectArrayElement(mod_dex_arrays, i, dex_arr);
         env->DeleteLocalRef(dex_arr);
+
+        jobjectArray pg_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
+        jobjectArray pc_arr = env->NewObjectArray(mh.pref_count, str_cls, nullptr);
+        for (uint16_t p = 0; p < mh.pref_count; ++p) {
+            if (pos + 6 > args->reply_payload_len) break;
+            uint16_t glen = 0;
+            uint32_t clen = 0;
+            memcpy(&glen, args->reply_payload + pos, 2);
+            memcpy(&clen, args->reply_payload + pos + 2, 4);
+            pos += 6;
+            jstring jg = make_jstr(glen);
+            jstring jc = make_jstr(clen);
+            env->SetObjectArrayElement(pg_arr, p, jg);
+            env->SetObjectArrayElement(pc_arr, p, jc);
+            env->DeleteLocalRef(jg);
+            env->DeleteLocalRef(jc);
+        }
+        env->SetObjectArrayElement(mod_pref_groups, i, pg_arr);
+        env->SetObjectArrayElement(mod_pref_contents, i, pc_arr);
+        env->DeleteLocalRef(pg_arr);
+        env->DeleteLocalRef(pc_arr);
     }
 
     if (apis_buf) {
@@ -496,7 +524,8 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         "init",
         "(Ljava/lang/ClassLoader;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;"
         "IZLjava/lang/String;Ljava/lang/String;"
-        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;)V");
+        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;"
+        "[[Ljava/lang/String;[[Ljava/lang/String;)V");
     if (!boot_init) {
         env->ExceptionClear();
         LOGE("Bootstrap.init signature mismatch");
@@ -520,7 +549,9 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         mod_apks,
         mod_inits,
         mod_apis,
-        mod_dex_arrays);
+        mod_dex_arrays,
+        mod_pref_groups,
+        mod_pref_contents);
 
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();

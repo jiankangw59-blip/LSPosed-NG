@@ -10,7 +10,7 @@ extern "C" {
 // Must stay wire-compatible with `crates/protocol/src/lib.rs`.
 #define LSPN_FRAME_MAGIC       0x4C53504Eu
 #define LSPN_PROTOCOL_VERSION  1u
-#define LSPN_MAX_PAYLOAD       (48u * 1024u * 1024u)
+#define LSPN_MAX_PAYLOAD       (96u * 1024u * 1024u)
 #define LSPN_MAX_FDS           64u
 #define LSPN_DEFAULT_SOCKET    "/data/adb/lspd/run/lspd.sock"
 
@@ -93,6 +93,7 @@ typedef struct LspnModuleDescHeader {
     uint16_t api_version;
     uint16_t flags;
     uint16_t dex_count;
+    uint16_t pref_count;
     uint16_t pkg_len;
     uint16_t apk_path_len;
     uint16_t init_classes_len;

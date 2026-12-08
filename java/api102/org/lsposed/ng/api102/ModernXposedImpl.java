@@ -32,8 +32,17 @@ public final class ModernXposedImpl implements XposedInterface {
         this.modulePackage = modulePackage;
         ApplicationInfo ai = new ApplicationInfo();
         ai.packageName = modulePackage;
-        ai.sourceDir = apkPath;
-        ai.publicSourceDir = apkPath;
+        ai.sourceDir = apkPath != null ? apkPath : "";
+        ai.publicSourceDir = ai.sourceDir;
+        ai.dataDir = "/data/user/0/" + modulePackage;
+        ai.deviceProtectedDataDir = "/data/user_de/0/" + modulePackage;
+        ai.enabled = true;
+        if (apkPath != null) {
+            int idx = apkPath.lastIndexOf('/');
+            if (idx > 0) {
+                ai.nativeLibraryDir = apkPath.substring(0, idx) + "/lib/arm64";
+            }
+        }
         this.moduleAppInfo = ai;
     }
 

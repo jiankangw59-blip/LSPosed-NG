@@ -3,9 +3,10 @@
 const LSPCTL_BIN = "/data/adb/modules/zygisk_lsposed/lspctl";
 
 let currentTab = "home";
-let currentLogTab = "daemon";
+let currentLogTab = "logcat";
 let modFilter = "all";
 let modulesCache = [];
+let repoCache = [];
 let appsCache = [];
 let editingModule = null;
 let selectedScope = new Set();
@@ -70,8 +71,11 @@ function switchTab(tab) {
   } else if (tab === "modules") {
     showView("view-modules", "模块", "按需加载 · 独立 ClassLoader 隔离");
     refreshModules();
+  } else if (tab === "repo") {
+    showView("view-repo", "模块仓库", "Xposed-Modules-Repo 在线索引");
+    refreshRepo();
   } else if (tab === "logs") {
-    showView("view-logs", "日志", "实时守护日志与 Hook Debug 追踪");
+    showView("view-logs", "日志", "实时 Logcat、守护日志与 Hook Debug");
     refreshLogs();
   } else if (tab === "settings") {
     showView("view-settings", "设置", "反检测、dex2oat 与备份维护");
@@ -281,6 +285,74 @@ function renderScopeApps() {
   });
 }
 
+// ---------- REPO (Xposed Modules Repository) ----------
+async function refreshRepo(force = false) {
+  const el = document.getElementById("repo-list");
+  if (repoCache.length && !force) {
+    renderRepo();
+    return;
+  }
+  el.innerHTML = `<div class="m3-card"><span class="muted small">正在从 modules.lsposed.org 拉取模块仓库...</span></div>`;
+  try {
+    let raw = "";
+    try {
+      const resp = await fetch("https://modules.lsposed.org/modules.json");
+      if (resp.ok) raw = await resp.text();
+    } catch (_) {
+      raw = await ksuExec("curl -fsSL --max-time 10 https://modules.lsposed.org/modules.json");
+    }
+    repoCache = JSON.parse(raw || "[]");
+    if (!modulesCache.length) {
+      try { modulesCache = (await ctl({ cmd: "module_list" })) || []; } catch (_) {}
+    }
+    renderRepo();
+  } catch (e) {
+    el.innerHTML = `<div class="m3-card"><span class="muted small">仓库拉取失败（需网络连接）: ${e.message}</span></div>`;
+  }
+}
+
+function renderRepo() {
+  const q = (document.getElementById("repo-search").value || "").toLowerCase();
+  const installed = new Set(modulesCache.map((m) => m.package_name));
+  const list = repoCache
+    .filter((r) => !q || (r.name || "").toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q) || (r.summary || "").toLowerCase().includes(q))
+    .slice(0, 80);
+
+  const el = document.getElementById("repo-list");
+  if (!list.length) {
+    el.innerHTML = `<div class="m3-card"><span class="muted small">无匹配仓库模块</span></div>`;
+    return;
+  }
+  el.innerHTML = list.map((r) => {
+    const isInst = installed.has(r.name);
+    const rel = (r.releases && r.releases[0]) || {};
+    const url = r.url || `https://github.com/Xposed-Modules-Repo/${r.name}/releases`;
+    return `
+      <div class="mod-item">
+        <div class="row-between">
+          <div class="min-w0">
+            <div class="mod-title">${r.description || r.name}</div>
+            <div class="muted small">${r.name}</div>
+          </div>
+          ${isInst ? `<span class="badge api100">已安装</span>` : `<span class="badge api102">${rel.name || "Release"}</span>`}
+        </div>
+        <div class="mod-desc">${r.summary || ""}</div>
+        <div class="row-between">
+          <span class="muted small">${r.updatedAt ? r.updatedAt.slice(0, 10) : ""}</span>
+          <button class="m3-btn small tonal btn-repo-open" data-url="${url}">打开下载页</button>
+        </div>
+      </div>`;
+  }).join("");
+
+  el.querySelectorAll(".btn-repo-open").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const url = b.dataset.url;
+      try { await ksuExec(`am start -a android.intent.action.VIEW -d ${shQuote(url)}`); }
+      catch (_) { window.open(url, "_blank"); }
+    });
+  });
+}
+
 // ---------- LOGS ----------
 async function refreshLogs() {
   try {
@@ -290,7 +362,15 @@ async function refreshLogs() {
     const q = (document.getElementById("log-search").value || "").toLowerCase();
     const minLevel = parseInt(document.getElementById("log-level").value || "0", 10);
 
-    if (currentLogTab === "daemon") {
+    if (currentLogTab === "logcat") {
+      try {
+        const raw = await ksuExec("logcat -d -t 300 -s LSPosed-NG:* LSPosed-Bridge:*");
+        const lines = raw.split("\n").filter((l) => !q || l.toLowerCase().includes(q));
+        lastRenderedLogs = lines.join("\n").trim() || "暂无模块运行日志";
+      } catch (_) {
+        lastRenderedLogs = "仅在真机 KernelSU/APatch 环境中可读取实时 Logcat";
+      }
+    } else if (currentLogTab === "daemon") {
       const logs = (await ctl({ cmd: "logs_tail", limit: 400 })) || [];
       const lvlName = { 2: "V", 3: "D", 4: "I", 5: "W", 6: "E" };
       const lines = logs
@@ -322,6 +402,10 @@ async function refreshSettings() {
     document.getElementById("set-dex2oat").checked = !!s.dex2oat_wrapper;
     document.getElementById("set-verbose").checked = !!s.verbose_log;
     document.getElementById("set-res-hook").checked = !!s.enable_resources_hook;
+    try {
+      const out = await ksuExec("[ -f /data/adb/lspd/disable_status_notification ] && echo 0 || echo 1");
+      document.getElementById("set-status-notif").checked = out.trim() !== "0";
+    } catch (_) {}
   } catch (e) {
     toast(`加载设置失败: ${e.message}`);
   }
@@ -346,8 +430,34 @@ function bindEvents() {
   document.getElementById("btn-refresh").addEventListener("click", () => {
     if (currentTab === "home") refreshHome();
     else if (currentTab === "modules") refreshModules();
+    else if (currentTab === "repo") refreshRepo(true);
     else if (currentTab === "logs") refreshLogs();
     else if (currentTab === "settings") refreshSettings();
+  });
+  document.getElementById("repo-search").addEventListener("input", renderRepo);
+  document.getElementById("btn-repo-reload").addEventListener("click", () => refreshRepo(true));
+  document.getElementById("btn-log-export").addEventListener("click", async () => {
+    try {
+      const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const dst = `/sdcard/Download/LSPosed-NG-${ts}.log`;
+      await ksuExec(`logcat -d -s LSPosed-NG:* LSPosed-Bridge:* > ${shQuote(dst)}`);
+      toast(`日志已导出至 ${dst}`);
+    } catch (e) {
+      toast(`导出失败: ${e.message}`);
+    }
+  });
+  document.getElementById("set-status-notif").addEventListener("change", async (e) => {
+    try {
+      if (e.target.checked) {
+        await ksuExec("rm -f /data/adb/lspd/disable_status_notification");
+        toast("已开启状态栏常驻通知");
+      } else {
+        await ksuExec("touch /data/adb/lspd/disable_status_notification");
+        toast("已关闭状态栏常驻通知（重启后生效）");
+      }
+    } catch (err) {
+      toast(`设置失败: ${err.message}`);
+    }
   });
 
   document.getElementById("btn-home-rescan").addEventListener("click", async () => {

@@ -146,11 +146,24 @@
       </div>
     </section>
 
-    <!-- TAB 3: LOGS (原版日志页 + Hook Debug) -->
+    <!-- TAB 3: REPO (原版在线模块仓库) -->
+    <section id="view-repo" class="view">
+      <div class="search-bar">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input type="search" id="repo-search" placeholder="搜索 Xposed Modules Repo..." />
+        <button class="m3-btn small tonal" id="btn-repo-reload">刷新</button>
+      </div>
+      <div id="repo-list" class="stack">
+        <div class="m3-card"><span class="muted small">点击仓库标签自动加载 Xposed 模块仓库...</span></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LOGS (实时 Logcat + 守护日志 + Hook Debug) -->
     <section id="view-logs" class="view">
-      <div class="seg-tabs">
-        <button class="seg active" data-logtab="daemon">模块与守护日志</button>
-        <button class="seg" data-logtab="hooks">Hook Debug 追踪</button>
+      <div class="seg-tabs three">
+        <button class="seg active" data-logtab="logcat">模块 Logcat</button>
+        <button class="seg" data-logtab="daemon">守护日志</button>
+        <button class="seg" data-logtab="hooks">Hook 追踪</button>
       </div>
 
       <div class="search-bar">
@@ -168,6 +181,7 @@
         <label class="toggle-pill"><input type="checkbox" id="chk-log-auto" /> 自动刷新</label>
         <label class="toggle-pill"><input type="checkbox" id="chk-hook-debug" /> Hook Debug</label>
         <div class="row-gap">
+          <button class="m3-btn small tonal" id="btn-log-export">导出</button>
           <button class="m3-btn small tonal" id="btn-log-copy">复制</button>
           <button class="m3-btn small danger-text" id="btn-log-clear">清空</button>
         </div>
@@ -180,6 +194,14 @@
     <section id="view-settings" class="view">
       <div class="m3-card">
         <div class="card-title">框架与反检测设置</div>
+
+        <div class="pref-row">
+          <div>
+            <div class="pref-title">状态栏常驻通知</div>
+            <div class="pref-desc">开机在状态栏显示 LSPosed-NG 激活状态，点击快速打开管理界面</div>
+          </div>
+          <label class="m3-switch"><input type="checkbox" id="set-status-notif" checked /><span class="slider"></span></label>
+        </div>
 
         <div class="pref-row">
           <div>
@@ -232,8 +254,8 @@
     </section>
   </main>
 
-  <!-- 原版 LSPosed 风格 Material 3 底部导航栏 -->
-  <nav class="bottom-nav" id="bottom-nav">
+  <!-- 原版 LSPosed 风格 Material 3 5栏底部导航栏 -->
+  <nav class="bottom-nav five" id="bottom-nav">
     <button class="nav-item active" data-tab="home">
       <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg></span>
       <span>主页</span>
@@ -241,6 +263,10 @@
     <button class="nav-item" data-tab="modules">
       <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg></span>
       <span>模块</span>
+    </button>
+    <button class="nav-item" data-tab="repo">
+      <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></span>
+      <span>仓库</span>
     </button>
     <button class="nav-item" data-tab="logs">
       <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg></span>
