@@ -162,6 +162,8 @@ private:
             rep_hdr.opcode != LSPN_OP_ZYGISK_CHECK_APP_REPLY ||
             !rep_payload ||
             rep_hdr.payload_len < sizeof(LspnZygiskCheckReplyHeader)) {
+            LOGE("query_daemon_via_companion(%s): recv_rc=%d op=0x%x len=%u fds=%u",
+                 pkg_name_, recv_rc, rep_hdr.opcode, rep_hdr.payload_len, rep_fd_count);
             if (rep_payload) free(rep_payload);
             lspn_close_fds(received_fds_, rep_fd_count);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
@@ -169,14 +171,24 @@ private:
         }
 
         const auto *reply = reinterpret_cast<const LspnZygiskCheckReplyHeader *>(rep_payload);
-        if (reply->inject == 0 || rep_fd_count < 2) {
+        if (reply->inject == 0) {
             // Strictly NOT in scope: unload immediately, zero memory trace!
             free(rep_payload);
             lspn_close_fds(received_fds_, rep_fd_count);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
+        if (rep_fd_count < 2) {
+            LOGE("query_daemon_via_companion(%s): inject=1 but only %u fds received (expected >=2)",
+                 pkg_name_, rep_fd_count);
+            free(rep_payload);
+            lspn_close_fds(received_fds_, rep_fd_count);
+            api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
+        LOGI("scoped process %s (uid=%u): inject=1 mods=%u fw_fds=%u total_fds=%u flags=0x%02x",
+             pkg_name_, uid_, reply->module_count, reply->framework_fd_count, rep_fd_count, reply->api_flags);
         should_inject_ = true;
         api_flags_ = reply->api_flags;
         reply_payload_ = rep_payload;
@@ -189,25 +201,32 @@ private:
         int bridge_fd = received_fds_[0];
         if (bridge_fd < 0) return;
 
+        lseek(bridge_fd, 0, SEEK_SET);
         android_dlextinfo extinfo;
         memset(&extinfo, 0, sizeof(extinfo));
-        extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+        extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET;
         extinfo.library_fd = bridge_fd;
+        extinfo.library_fd_offset = 0;
 
         // Anonymous load: no disk path for liblspd_bridge.so in /proc/self/maps!
         void *handle = android_dlopen_ext("libjit_bridge.so", RTLD_NOW | RTLD_LOCAL, &extinfo);
+        if (!handle) {
+            LOGW("memfd android_dlopen_ext failed (%s); falling back to disk path", dlerror());
+            handle = dlopen("/data/adb/modules/zygisk_lsposed/lib/arm64-v8a/liblspd_bridge.so",
+                            RTLD_NOW | RTLD_LOCAL);
+        }
         close(bridge_fd);
         received_fds_[0] = -1;
 
         if (!handle) {
-            LOGE("android_dlopen_ext(memfd bridge) failed: %s", dlerror());
+            LOGE("failed to load liblspd_bridge.so for %s: %s", pkg_name_, dlerror());
             return;
         }
 
         auto bootstrap_fn = reinterpret_cast<LspnBridgeBootstrapFn>(
             dlsym(handle, "lspd_bridge_bootstrap"));
         if (!bootstrap_fn) {
-            LOGE("dlsym(lspd_bridge_bootstrap) failed");
+            LOGE("dlsym(lspd_bridge_bootstrap) failed for %s", pkg_name_);
             return;
         }
 
@@ -225,6 +244,8 @@ private:
         int rc = bootstrap_fn(env_, &init_args);
         if (rc != 0) {
             LOGE("lspd_bridge_bootstrap returned %d for %s", rc, pkg_name_);
+        } else {
+            LOGI("lspd_bridge_bootstrap succeeded for %s", pkg_name_);
         }
     }
 
@@ -289,11 +310,17 @@ void companion_handler(int client_fd) {
     int rep_fds[LSPN_MAX_FDS];
     uint32_t rep_fd_count = 0;
 
-    if (lspn_recv_frame(daemon_fd, &rep_hdr, &rep_payload, rep_fds, LSPN_MAX_FDS, &rep_fd_count) == 0) {
-        lspn_send_frame(
+    int rrc = lspn_recv_frame(daemon_fd, &rep_hdr, &rep_payload, rep_fds, LSPN_MAX_FDS, &rep_fd_count);
+    if (rrc == 0) {
+        int src = lspn_send_frame(
             client_fd, rep_hdr.opcode, rep_payload, rep_hdr.payload_len, rep_fds, rep_fd_count);
+        if (src != 0) {
+            LOGE("companion: send_frame to zygote failed (fds=%u, len=%u)", rep_fd_count, rep_hdr.payload_len);
+        }
         free(rep_payload);
         lspn_close_fds(rep_fds, rep_fd_count);
+    } else {
+        LOGE("companion: recv_frame from lspd failed (rc=%d)", rrc);
     }
 
     close(daemon_fd);

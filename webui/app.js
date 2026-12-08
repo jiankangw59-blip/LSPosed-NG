@@ -1,113 +1,46 @@
-// KernelSU / APatch WebUI bridge -> Pure-Native Rust `lspctl --json raw '<json>'`
+// LSPosed-NG Material 3 WebUI (KernelSU / APatch WebView -> Pure-Native Rust lspctl)
 
 const LSPCTL_BIN = "/data/adb/modules/zygisk_lsposed/lspctl";
-let cachedModules = [];
-let cachedApps = [];
-let editingModulePkg = null;
-let selectedScopeSet = new Set();
+
+let currentTab = "home";
+let currentLogTab = "daemon";
+let modFilter = "all";
+let modulesCache = [];
+let appsCache = [];
+let editingModule = null;
+let selectedScope = new Set();
+let autoLogTimer = null;
+let lastRenderedLogs = "";
 
 function ksuExec(cmd) {
   return new Promise((resolve, reject) => {
     if (typeof window.ksu !== "undefined" && typeof window.ksu.exec === "function") {
-      const cbName = "__lspn_cb_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
-      window[cbName] = (errno, stdout, stderr) => {
-        delete window[cbName];
+      const cb = "__lspng_cb_" + Date.now() + "_" + Math.floor(Math.random() * 1e6);
+      window[cb] = (errno, stdout, stderr) => {
+        delete window[cb];
         if (errno === 0) resolve(stdout || "");
-        else reject(new Error(stderr || stdout || `exit ${errno}`));
+        else reject(new Error((stderr || stdout || `exit ${errno}`).trim()));
       };
-      window.ksu.exec(cmd, "{}", cbName);
+      window.ksu.exec(cmd, "{}", cb);
       return;
     }
     reject(new Error("PREVIEW_MODE"));
   });
 }
 
-function shellQuote(str) {
-  return "'" + String(str).replace(/'/g, "'\\''") + "'";
+function shQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
 
-async function ctl(reqObj) {
-  const payload = JSON.stringify(reqObj);
+async function ctl(req) {
   try {
-    const out = await ksuExec(`${LSPCTL_BIN} --json raw ${shellQuote(payload)}`);
-    const parsed = JSON.parse(out);
-    if (!parsed.ok) throw new Error(parsed.error || "daemon error");
-    return parsed.data;
+    const out = await ksuExec(`${LSPCTL_BIN} --json raw ${shQuote(JSON.stringify(req))}`);
+    const res = JSON.parse(out);
+    if (!res.ok) throw new Error(res.error || "daemon error");
+    return res.data;
   } catch (err) {
-    if (err.message === "PREVIEW_MODE") {
-      return mockCtl(reqObj);
-    }
+    if (err.message === "PREVIEW_MODE") return mockCtl(req);
     throw err;
-  }
-}
-
-function mockCtl(req) {
-  switch (req.cmd) {
-    case "status":
-      return {
-        framework_name: "LSPosed-NG (Preview)",
-        framework_version: "3.0.0-ng",
-        framework_version_code: 8000,
-        api_version: 102,
-        pid: 1337,
-        uptime_secs: 420,
-        rss_kb: 3120,
-        total_modules: 2,
-        enabled_modules: 1,
-        active_injections: 4,
-        skipped_non_scoped: 86,
-        hook_debug_enabled: false,
-        dex2oat_wrapper_enabled: true,
-        socket_path: "/data/adb/lspd/run/lspd.sock",
-        db_path: "/data/adb/lspd/config/modules_config.db",
-        memfd_cached_assets: [
-          "bridge:arm64-v8a",
-          "framework-core.dex",
-          "framework-api82.dex",
-          "framework-api102.dex"
-        ]
-      };
-    case "module_list":
-      return [
-        {
-          mid: 1,
-          package_name: "io.github.example.modern102",
-          apk_path: "/data/app/io.github.example.modern102/base.apk",
-          enabled: true,
-          api_version: 102,
-          min_api_version: 101,
-          description: "Modern API 102 module with HookBuilder & HotReload",
-          init_classes: ["io.github.example.modern102.Entry"],
-          scope_count: 2,
-          static_scope: false
-        },
-        {
-          mid: 2,
-          package_name: "com.legacy.xposed82.mod",
-          apk_path: "/data/app/com.legacy.xposed82.mod/base.apk",
-          enabled: false,
-          api_version: 82,
-          min_api_version: 82,
-          description: "Legacy Xposed API 82 module (loaded on demand)",
-          init_classes: ["com.legacy.xposed82.mod.Main"],
-          scope_count: 0,
-          static_scope: false
-        }
-      ];
-    case "scope_list":
-      return [{ app_pkg_name: "android", user_id: 0 }, { app_pkg_name: "com.android.systemui", user_id: 0 }];
-    case "scope_targets":
-      return [
-        { package_name: "android", uid: 1000, user_id: 0, is_system: true, apk_path: "" },
-        { package_name: "com.android.systemui", uid: 10050, user_id: 0, is_system: true, apk_path: "" },
-        { package_name: "com.example.demo", uid: 10234, user_id: 0, is_system: false, apk_path: "" }
-      ];
-    case "logs_tail":
-      return [{ timestamp_ms: Date.now(), level: 4, pid: 1337, uid: 0, tag: "lspd", message: "LSPosed-NG 3.0.0-ng (API 102) preview mode" }];
-    case "settings_get":
-      return { verbose_log: false, dex2oat_wrapper: true, enable_resources_hook: false, hide_from_non_scoped: true, hook_debug_enabled: false };
-    default:
-      return {};
   }
 }
 
@@ -115,164 +48,273 @@ function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
-  clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  clearTimeout(window.__toastT);
+  window.__toastT = setTimeout(() => el.classList.add("hidden"), 2500);
 }
 
-async function refreshOverview() {
-  try {
-    const s = await ctl({ cmd: "status" });
-    document.getElementById("daemon-state-badge").textContent = `运行中 · PID ${s.pid}`;
-    document.getElementById("daemon-state-badge").className = "badge ok";
-    document.getElementById("fw-title").textContent = `${s.framework_name} ${s.framework_version}`;
-    document.getElementById("fw-api").textContent = s.api_version;
-    document.getElementById("stat-rss").textContent = `${(s.rss_kb / 1024).toFixed(2)} MB`;
-    document.getElementById("stat-mods").textContent = `${s.enabled_modules} / ${s.total_modules}`;
-    document.getElementById("stat-inj").textContent = s.active_injections;
-    document.getElementById("stat-skip").textContent = s.skipped_non_scoped;
+function showView(viewId, title, subtitle, showBack = false) {
+  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  document.getElementById(viewId).classList.add("active");
+  document.getElementById("page-title").textContent = title;
+  document.getElementById("page-subtitle").textContent = subtitle;
+  document.getElementById("btn-back").classList.toggle("hidden", !showBack);
+  document.getElementById("bottom-nav").classList.toggle("hidden", showBack);
+}
 
-    const kv = [
-      ["运行时长", `${s.uptime_secs}s`],
-      ["版本代码", `${s.framework_version_code}`],
-      ["UDS 路径", s.socket_path],
-      ["数据库路径", s.db_path],
-      ["dex2oat 包装", s.dex2oat_wrapper_enabled ? "已开启" : "已关闭"],
-      ["Hook Debug", s.hook_debug_enabled ? "已开启" : "已关闭"]
-    ];
-    document.getElementById("runtime-kv").innerHTML = kv
-      .map(([k, v]) => `<div class="kv-item"><dt>${k}</dt><dd>${v}</dd></div>`)
-      .join("");
-
-    document.getElementById("memfd-chips").innerHTML = (s.memfd_cached_assets || [])
-      .map((a) => `<span class="chip">${a}</span>`)
-      .join("") || `<span class="subtitle">无缓存资产</span>`;
-  } catch (e) {
-    document.getElementById("daemon-state-badge").textContent = "守护进程未连接";
-    document.getElementById("daemon-state-badge").className = "badge err";
-    toast(`状态获取失败: ${e.message}`);
+function switchTab(tab) {
+  currentTab = tab;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  if (tab === "home") {
+    showView("view-home", "LSPosed-NG", "Rust Native · API 82 / 100 / 101 / 102");
+    refreshHome();
+  } else if (tab === "modules") {
+    showView("view-modules", "模块", "按需加载 · 独立 ClassLoader 隔离");
+    refreshModules();
+  } else if (tab === "logs") {
+    showView("view-logs", "日志", "实时守护日志与 Hook Debug 追踪");
+    refreshLogs();
+  } else if (tab === "settings") {
+    showView("view-settings", "设置", "反检测、dex2oat 与备份维护");
+    refreshSettings();
   }
 }
 
+// ---------- HOME ----------
+async function refreshHome() {
+  const card = document.getElementById("home-status-card");
+  try {
+    const s = await ctl({ cmd: "status" });
+    card.className = "m3-status-card ok";
+    document.getElementById("home-status-title").textContent = "已激活 · Zygisk 模式";
+    document.getElementById("home-status-sub").textContent = `${s.framework_name} ${s.framework_version} (${s.framework_version_code}) · PID ${s.pid}`;
+    document.getElementById("home-api-ver").textContent = s.api_version;
+
+    document.getElementById("m-rss").textContent = `${(s.rss_kb / 1024).toFixed(2)} MB`;
+    document.getElementById("m-mods").textContent = `${s.enabled_modules} / ${s.total_modules}`;
+    document.getElementById("m-inj").textContent = s.active_injections;
+    document.getElementById("m-skip").textContent = s.skipped_non_scoped;
+
+    const info = [
+      ["Android 版本", `${s.android_version || "-"} (API ${s.android_sdk || "-"})`],
+      ["系统架构 (ABI)", s.abi || "arm64-v8a"],
+      ["内核版本", s.kernel || "-"],
+      ["守护运行时长", `${s.uptime_secs} 秒`],
+      ["API 兼容矩阵", "82 / 100 / 101 / 102"],
+      ["dex2oat 包装", s.dex2oat_wrapper_enabled ? "已开启" : "已关闭"],
+      ["Hook Debug", s.hook_debug_enabled ? "已开启" : "已关闭"],
+      ["UDS Socket", s.socket_path],
+      ["配置数据库", s.db_path]
+    ];
+    document.getElementById("home-sys-info").innerHTML = info
+      .map(([k, v]) => `<div class="info-row"><span class="info-k">${k}</span><span class="info-v">${v}</span></div>`)
+      .join("");
+
+    const assets = s.memfd_cached_assets || [];
+    document.getElementById("memfd-count").textContent = assets.length;
+    document.getElementById("home-memfd-list").innerHTML = assets.length
+      ? assets.map((a) => `<span class="chip">${a}</span>`).join("")
+      : `<span class="muted small">暂无缓存资产</span>`;
+  } catch (e) {
+    card.className = "m3-status-card err";
+    document.getElementById("home-status-title").textContent = "未激活 / 守护进程离线";
+    document.getElementById("home-status-sub").textContent = e.message;
+  }
+}
+
+// ---------- MODULES ----------
 async function refreshModules() {
   try {
-    cachedModules = (await ctl({ cmd: "module_list" })) || [];
+    modulesCache = (await ctl({ cmd: "module_list" })) || [];
     renderModules();
   } catch (e) {
     toast(`模块加载失败: ${e.message}`);
   }
 }
 
+function apiBadgeClass(ver) {
+  if (ver >= 101) return "api102";
+  if (ver === 100) return "api100";
+  return "api82";
+}
+
 function renderModules() {
   const q = (document.getElementById("mod-search").value || "").toLowerCase();
-  const list = cachedModules.filter(
-    (m) => m.package_name.toLowerCase().includes(q) || (m.description || "").toLowerCase().includes(q)
-  );
-  const container = document.getElementById("module-list");
-  if (!list.length) {
-    container.innerHTML = `<div class="card"><span class="subtitle">未发现 Xposed 模块</span></div>`;
+  const filtered = modulesCache.filter((m) => {
+    if (modFilter === "enabled" && !m.enabled) return false;
+    if (modFilter === "disabled" && m.enabled) return false;
+    if (modFilter === "api102" && m.api_version < 101) return false;
+    if (modFilter === "api100" && m.api_version !== 100) return false;
+    if (modFilter === "api82" && m.api_version >= 100) return false;
+    return m.package_name.toLowerCase().includes(q) || (m.description || "").toLowerCase().includes(q);
+  });
+
+  const el = document.getElementById("module-list");
+  if (!filtered.length) {
+    el.innerHTML = `<div class="m3-card"><span class="muted small">没有匹配的模块</span></div>`;
     return;
   }
-  container.innerHTML = list
-    .map((m) => {
-      const badgeCls = m.api_version >= 100 ? "api102" : "api82";
-      return `
-      <div class="mod-card">
-        <div class="mod-top">
-          <div class="mod-pkg">${m.package_name}</div>
-          <input type="checkbox" class="switch mod-toggle" data-pkg="${m.package_name}" ${m.enabled ? "checked" : ""} />
-        </div>
-        <div class="mod-desc">${m.description || m.apk_path}</div>
-        <div class="mod-meta">
-          <span class="badge ${badgeCls}">API ${m.api_version}</span>
-          <span class="subtitle">作用域: ${m.scope_count} 个应用</span>
-          <button class="btn secondary btn-scope" data-pkg="${m.package_name}">配置作用域</button>
-        </div>
-      </div>`;
-    })
-    .join("");
 
-  container.querySelectorAll(".mod-toggle").forEach((sw) => {
+  el.innerHTML = filtered.map((m) => `
+    <div class="mod-item" data-pkg="${m.package_name}">
+      <div class="row-between">
+        <div class="min-w0 mod-open-trigger" data-pkg="${m.package_name}" style="cursor:pointer;flex:1;">
+          <div class="mod-title">${m.package_name}</div>
+          <div class="mod-desc">${m.description || m.apk_path}</div>
+        </div>
+        <label class="m3-switch">
+          <input type="checkbox" class="mod-sw" data-pkg="${m.package_name}" ${m.enabled ? "checked" : ""} />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row-between" style="margin-top:6px;">
+        <div class="row-gap">
+          <span class="badge ${apiBadgeClass(m.api_version)}">API ${m.api_version}</span>
+          ${m.static_scope ? `<span class="badge api100">静态作用域</span>` : ""}
+          <span class="muted small">${m.scope_count} 个作用域</span>
+        </div>
+        <button class="m3-btn small tonal btn-open-scope" data-pkg="${m.package_name}">作用域</button>
+      </div>
+    </div>
+  `).join("");
+
+  el.querySelectorAll(".mod-sw").forEach((sw) => {
     sw.addEventListener("change", async (e) => {
       const pkg = e.target.dataset.pkg;
       const enable = e.target.checked;
       try {
         await ctl({ cmd: enable ? "module_enable" : "module_disable", package_name: pkg });
+        const item = modulesCache.find((x) => x.package_name === pkg);
+        if (item) item.enabled = enable;
         toast(`${pkg} ${enable ? "已启用" : "已禁用"}`);
-        refreshOverview();
       } catch (err) {
         e.target.checked = !enable;
-        toast(`操作失败: ${err.message}`);
+        toast(`失败: ${err.message}`);
       }
     });
   });
 
-  container.querySelectorAll(".btn-scope").forEach((btn) => {
-    btn.addEventListener("click", () => openScopeModal(btn.dataset.pkg));
+  el.querySelectorAll(".btn-open-scope, .mod-open-trigger").forEach((btn) => {
+    btn.addEventListener("click", () => openModuleScope(btn.dataset.pkg));
   });
 }
 
-async function openScopeModal(modulePkg) {
-  editingModulePkg = modulePkg;
-  document.getElementById("scope-mod-pkg").textContent = modulePkg;
-  document.getElementById("scope-modal").classList.remove("hidden");
+// ---------- MODULE SCOPE & DETAIL ----------
+async function openModuleScope(pkg) {
   try {
-    const includeSystem = document.getElementById("chk-system-apps").checked;
-    const [scopeList, targets] = await Promise.all([
-      ctl({ cmd: "scope_list", module_pkg: modulePkg }),
-      ctl({ cmd: "scope_targets", include_system: includeSystem, user_id: 0 })
-    ]);
-    selectedScopeSet = new Set((scopeList || []).map((s) => s.app_pkg_name));
-    cachedApps = targets || [];
-    renderScopeApps();
+    const show = await ctl({ cmd: "module_show", package_name: pkg });
+    editingModule = show.module;
+    selectedScope = new Set((show.scope || []).map((s) => s.app_pkg_name));
+
+    showView("view-scope", "作用域配置", pkg, true);
+    document.getElementById("scope-mod-pkg").textContent = editingModule.package_name;
+    document.getElementById("scope-mod-meta").textContent =
+      `API ${editingModule.api_version} (min ${editingModule.min_api_version}) · 推荐作用域 ${(editingModule.default_scope || []).length} 个`;
+    document.getElementById("scope-mod-enabled").checked = !!editingModule.enabled;
+
+    const details = [
+      ["APK 路径", editingModule.apk_path || "-"],
+      ["入口类", (editingModule.init_classes || []).join(", ") || "-"],
+      ["推荐作用域", (editingModule.default_scope || []).join(", ") || "无"]
+    ];
+    document.getElementById("scope-mod-details").innerHTML = details
+      .map(([k, v]) => `<div class="info-row"><span class="info-k">${k}</span><span class="info-v">${v}</span></div>`)
+      .join("");
+
+    await loadScopeTargets();
   } catch (e) {
-    toast(`加载作用域失败: ${e.message}`);
+    toast(`读取模块详情失败: ${e.message}`);
   }
+}
+
+async function loadScopeTargets() {
+  const includeSystem = document.getElementById("chk-scope-system").checked;
+  appsCache = (await ctl({ cmd: "scope_targets", include_system: includeSystem, user_id: 0 })) || [];
+  // Ensure "system" pseudo-target is always selectable alongside "android"
+  if (!appsCache.some((a) => a.package_name === "system")) {
+    appsCache.unshift({ package_name: "system", uid: 1000, user_id: 0, is_system: true, apk_path: "系统框架 (system_server)" });
+  }
+  renderScopeApps();
 }
 
 function renderScopeApps() {
   const q = (document.getElementById("scope-search").value || "").toLowerCase();
-  const filtered = cachedApps.filter((a) => a.package_name.toLowerCase().includes(q));
-  const listEl = document.getElementById("scope-app-list");
-  listEl.innerHTML = filtered
-    .map((a) => {
-      const checked = selectedScopeSet.has(a.package_name) ? "checked" : "";
-      return `
-      <label class="scope-item">
-        <div>
-          <div><strong>${a.package_name}</strong></div>
-          <small class="subtitle">UID ${a.uid}${a.is_system ? " · 系统" : ""}</small>
+  const onlySelected = document.getElementById("chk-scope-selected").checked;
+  const recSet = new Set((editingModule && editingModule.default_scope) || []);
+
+  document.getElementById("scope-selected-count").textContent = `已选 ${selectedScope.size}`;
+
+  const list = appsCache
+    .filter((a) => {
+      if (onlySelected && !selectedScope.has(a.package_name)) return false;
+      return a.package_name.toLowerCase().includes(q);
+    })
+    .sort((a, b) => {
+      const sa = selectedScope.has(a.package_name) ? 0 : 1;
+      const sb = selectedScope.has(b.package_name) ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      const ra = recSet.has(a.package_name) ? 0 : 1;
+      const rb = recSet.has(b.package_name) ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return a.package_name.localeCompare(b.package_name);
+    });
+
+  const el = document.getElementById("scope-app-list");
+  el.innerHTML = list.map((a) => {
+    const isRec = recSet.has(a.package_name);
+    const checked = selectedScope.has(a.package_name) ? "checked" : "";
+    return `
+      <label class="scope-app-row ${isRec ? "recommended" : ""}">
+        <div class="min-w0">
+          <div class="mod-title">${a.package_name}</div>
+          <div class="muted small">UID ${a.uid}${a.is_system ? " · 系统" : ""}${isRec ? " · 推荐" : ""}</div>
         </div>
         <input type="checkbox" class="scope-chk" data-app="${a.package_name}" ${checked} />
       </label>`;
-    })
-    .join("");
+  }).join("");
 
-  listEl.querySelectorAll(".scope-chk").forEach((chk) => {
+  el.querySelectorAll(".scope-chk").forEach((chk) => {
     chk.addEventListener("change", (e) => {
-      const app = e.target.dataset.app;
-      if (e.target.checked) selectedScopeSet.add(app);
-      else selectedScopeSet.delete(app);
+      if (e.target.checked) selectedScope.add(e.target.dataset.app);
+      else selectedScope.delete(e.target.dataset.app);
+      document.getElementById("scope-selected-count").textContent = `已选 ${selectedScope.size}`;
     });
   });
 }
 
+// ---------- LOGS ----------
 async function refreshLogs() {
   try {
-    const [logs, settings] = await Promise.all([
-      ctl({ cmd: "logs_tail", limit: 250 }),
-      ctl({ cmd: "settings_get" })
-    ]);
+    const settings = await ctl({ cmd: "settings_get" });
     document.getElementById("chk-hook-debug").checked = !!settings.hook_debug_enabled;
-    const lines = (logs || []).map((l) => {
-      const dt = new Date(l.timestamp_ms).toISOString().slice(11, 23);
-      return `[${dt}] [P:${l.pid} U:${l.uid}] ${l.tag}: ${l.message}`;
-    });
-    document.getElementById("log-output").textContent = lines.length ? lines.join("\n") : "暂无日志";
+
+    const q = (document.getElementById("log-search").value || "").toLowerCase();
+    const minLevel = parseInt(document.getElementById("log-level").value || "0", 10);
+
+    if (currentLogTab === "daemon") {
+      const logs = (await ctl({ cmd: "logs_tail", limit: 400 })) || [];
+      const lvlName = { 2: "V", 3: "D", 4: "I", 5: "W", 6: "E" };
+      const lines = logs
+        .filter((l) => l.level >= minLevel)
+        .map((l) => {
+          const ts = new Date(l.timestamp_ms).toISOString().slice(11, 23);
+          return `[${ts}] ${lvlName[l.level] || l.level}/${l.tag}(${l.pid}): ${l.message}`;
+        })
+        .filter((line) => !q || line.toLowerCase().includes(q));
+      lastRenderedLogs = lines.join("\n") || "暂无匹配日志";
+    } else {
+      const hooks = (await ctl({ cmd: "hook_debug_dump" })) || [];
+      const filtered = hooks.filter((h) => !q || JSON.stringify(h).toLowerCase().includes(q));
+      lastRenderedLogs = filtered.length
+        ? JSON.stringify(filtered, null, 2)
+        : "暂无 Hook Debug 记录（请先打开上方 Hook Debug 开关并重启目标应用）";
+    }
+    document.getElementById("log-console").textContent = lastRenderedLogs;
   } catch (e) {
-    document.getElementById("log-output").textContent = `日志读取失败: ${e.message}`;
+    document.getElementById("log-console").textContent = `读取失败: ${e.message}`;
   }
 }
 
+// ---------- SETTINGS ----------
 async function refreshSettings() {
   try {
     const s = await ctl({ cmd: "settings_get" });
@@ -281,93 +323,159 @@ async function refreshSettings() {
     document.getElementById("set-verbose").checked = !!s.verbose_log;
     document.getElementById("set-res-hook").checked = !!s.enable_resources_hook;
   } catch (e) {
-    toast(`设置加载失败: ${e.message}`);
+    toast(`加载设置失败: ${e.message}`);
+  }
+}
+
+async function backupDb() {
+  try {
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const dst = `/sdcard/Download/LSPosed-NG-modules_config-${ts}.db`;
+    await ksuExec(`cp /data/adb/lspd/config/modules_config.db ${shQuote(dst)}`);
+    toast(`已备份到 ${dst}`);
+  } catch (e) {
+    toast(`备份失败: ${e.message}`);
   }
 }
 
 function bindEvents() {
-  document.querySelectorAll(".tab").forEach((t) => {
-    t.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
-      document.querySelectorAll(".panel").forEach((x) => x.classList.remove("active"));
-      t.classList.add("active");
-      document.getElementById("tab-" + t.dataset.tab).classList.add("active");
-      if (t.dataset.tab === "overview") refreshOverview();
-      if (t.dataset.tab === "modules") refreshModules();
-      if (t.dataset.tab === "logs") refreshLogs();
-      if (t.dataset.tab === "settings") refreshSettings();
+  document.querySelectorAll(".nav-item").forEach((b) =>
+    b.addEventListener("click", () => switchTab(b.dataset.tab))
+  );
+  document.getElementById("btn-back").addEventListener("click", () => switchTab("modules"));
+  document.getElementById("btn-refresh").addEventListener("click", () => {
+    if (currentTab === "home") refreshHome();
+    else if (currentTab === "modules") refreshModules();
+    else if (currentTab === "logs") refreshLogs();
+    else if (currentTab === "settings") refreshSettings();
+  });
+
+  document.getElementById("btn-home-rescan").addEventListener("click", async () => {
+    await ctl({ cmd: "module_rescan" });
+    toast("模块重新扫描完成");
+    refreshHome();
+  });
+  document.getElementById("btn-home-backup").addEventListener("click", backupDb);
+  document.getElementById("btn-set-backup").addEventListener("click", backupDb);
+
+  document.getElementById("mod-search").addEventListener("input", renderModules);
+  document.getElementById("btn-mod-rescan").addEventListener("click", async () => {
+    await ctl({ cmd: "module_rescan" });
+    toast("重新扫描完成");
+    refreshModules();
+  });
+  document.querySelectorAll("#mod-filters .fchip").forEach((c) => {
+    c.addEventListener("click", () => {
+      document.querySelectorAll("#mod-filters .fchip").forEach((x) => x.classList.remove("active"));
+      c.classList.add("active");
+      modFilter = c.dataset.filter;
+      renderModules();
     });
   });
 
-  document.getElementById("btn-refresh").addEventListener("click", () => {
-    refreshOverview();
-    refreshModules();
-  });
-  document.getElementById("mod-search").addEventListener("input", renderModules);
-  document.getElementById("btn-rescan").addEventListener("click", async () => {
-    await ctl({ cmd: "module_rescan" });
-    toast("已重新扫描模块");
-    refreshModules();
-    refreshOverview();
-  });
-
-  document.getElementById("btn-close-scope").addEventListener("click", () => {
-    document.getElementById("scope-modal").classList.add("hidden");
+  // Scope page controls
+  document.getElementById("scope-mod-enabled").addEventListener("change", async (e) => {
+    if (!editingModule) return;
+    await ctl({ cmd: e.target.checked ? "module_enable" : "module_disable", package_name: editingModule.package_name });
+    toast(`已${e.target.checked ? "启用" : "禁用"}模块`);
   });
   document.getElementById("scope-search").addEventListener("input", renderScopeApps);
-  document.getElementById("chk-system-apps").addEventListener("change", () => {
-    if (editingModulePkg) openScopeModal(editingModulePkg);
+  document.getElementById("chk-scope-system").addEventListener("change", loadScopeTargets);
+  document.getElementById("chk-scope-selected").addEventListener("change", renderScopeApps);
+  document.getElementById("btn-scope-rec").addEventListener("click", () => {
+    const rec = (editingModule && editingModule.default_scope) || [];
+    if (!rec.length) { toast("该模块未声明推荐作用域"); return; }
+    rec.forEach((p) => selectedScope.add(p));
+    renderScopeApps();
+    toast(`已勾选 ${rec.length} 个推荐作用域`);
   });
   document.getElementById("btn-scope-clear").addEventListener("click", () => {
-    selectedScopeSet.clear();
+    selectedScope.clear();
     renderScopeApps();
   });
   document.getElementById("btn-scope-save").addEventListener("click", async () => {
-    if (!editingModulePkg) return;
-    const targets = Array.from(selectedScopeSet).map((pkg) => ({ app_pkg_name: pkg, user_id: 0 }));
-    await ctl({ cmd: "scope_set", module_pkg: editingModulePkg, targets });
+    if (!editingModule) return;
+    const targets = Array.from(selectedScope).map((app_pkg_name) => ({ app_pkg_name, user_id: 0 }));
+    await ctl({ cmd: "scope_set", module_pkg: editingModule.package_name, targets });
     toast(`已保存 ${targets.length} 个作用域目标`);
-    document.getElementById("scope-modal").classList.add("hidden");
-    refreshModules();
+  });
+  document.getElementById("btn-scope-force-stop").addEventListener("click", async () => {
+    const pkgs = Array.from(selectedScope).filter((p) => p !== "system" && p !== "android");
+    if (!pkgs.length) { toast("没有可强停的普通应用"); return; }
+    try {
+      const cmd = pkgs.map((p) => `am force-stop ${shQuote(p)}`).join(" ; ");
+      await ksuExec(cmd);
+      toast(`已强行停止 ${pkgs.length} 个作用域应用`);
+    } catch (e) {
+      toast(`强停失败: ${e.message}`);
+    }
   });
 
+  // Logs controls
+  document.querySelectorAll(".seg").forEach((s) => {
+    s.addEventListener("click", () => {
+      document.querySelectorAll(".seg").forEach((x) => x.classList.remove("active"));
+      s.classList.add("active");
+      currentLogTab = s.dataset.logtab;
+      refreshLogs();
+    });
+  });
+  document.getElementById("log-search").addEventListener("input", refreshLogs);
+  document.getElementById("log-level").addEventListener("change", refreshLogs);
   document.getElementById("chk-hook-debug").addEventListener("change", async (e) => {
     await ctl({ cmd: e.target.checked ? "hook_debug_enable" : "hook_debug_disable" });
     toast(`Hook Debug 已${e.target.checked ? "开启" : "关闭"}`);
   });
-  document.getElementById("btn-dump-hooks").addEventListener("click", async () => {
-    const items = await ctl({ cmd: "hook_debug_dump" });
-    document.getElementById("log-output").textContent = JSON.stringify(items, null, 2);
+  document.getElementById("chk-log-auto").addEventListener("change", (e) => {
+    clearInterval(autoLogTimer);
+    if (e.target.checked) autoLogTimer = setInterval(refreshLogs, 2000);
   });
-  document.getElementById("btn-clear-logs").addEventListener("click", async () => {
+  document.getElementById("btn-log-copy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(lastRenderedLogs); toast("日志已复制"); }
+    catch (_) { toast("当前 WebView 不支持剪贴板 API"); }
+  });
+  document.getElementById("btn-log-clear").addEventListener("click", async () => {
     await ctl({ cmd: "logs_clear" });
     refreshLogs();
   });
 
-  const settingMap = [
+  // Settings controls
+  [
     ["set-hide-non-scoped", "hide_from_non_scoped"],
     ["set-dex2oat", "dex2oat_wrapper"],
     ["set-verbose", "verbose_log"],
     ["set-res-hook", "enable_resources_hook"]
-  ];
-  for (const [id, key] of settingMap) {
+  ].forEach(([id, key]) => {
     document.getElementById(id).addEventListener("change", async (e) => {
       await ctl({ cmd: "settings_update", [key]: e.target.checked });
-      toast("设置已保存");
+      toast("设置已生效");
     });
-  }
-
-  document.getElementById("btn-disable-all").addEventListener("click", async () => {
+  });
+  document.getElementById("btn-set-disable-all").addEventListener("click", async () => {
     await ctl({ cmd: "module_disable_all" });
     toast("已禁用全部模块");
-    refreshOverview();
-    refreshModules();
   });
-  document.getElementById("btn-soft-reboot").addEventListener("click", async () => {
+  document.getElementById("btn-set-soft-reboot").addEventListener("click", async () => {
     await ctl({ cmd: "stop", emulated_soft_reboot: true });
     toast("已通知 lspd 停止");
   });
 }
 
+function mockCtl(req) {
+  if (req.cmd === "status") {
+    return {
+      framework_name: "LSPosed-NG", framework_version: "3.0.0-ng", framework_version_code: 8000,
+      api_version: 102, pid: 1655, uptime_secs: 120, rss_kb: 5836, total_modules: 68, enabled_modules: 43,
+      active_injections: 31, skipped_non_scoped: 111, hook_debug_enabled: false, dex2oat_wrapper_enabled: true,
+      socket_path: "/data/adb/lspd/run/lspd.sock", db_path: "/data/adb/lspd/config/modules_config.db",
+      android_version: "16", android_sdk: "36", abi: "arm64-v8a", kernel: "6.6.66-android15",
+      memfd_cached_assets: ["bridge:arm64-v8a", "framework-core.dex", "framework-api82.dex", "framework-api100.dex", "framework-api102.dex"]
+    };
+  }
+  if (req.cmd === "module_list") return [];
+  if (req.cmd === "settings_get") return { verbose_log: false, dex2oat_wrapper: true, enable_resources_hook: false, hide_from_non_scoped: true, hook_debug_enabled: false };
+  return [];
+}
+
 bindEvents();
-refreshOverview();
+switchTab("home");

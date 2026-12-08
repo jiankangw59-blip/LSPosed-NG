@@ -199,12 +199,38 @@ mod unix_impl {
                     match ZygiskCheckRequest::decode(&payload) {
                         Ok(req) => {
                             let (reply, fds) = state.handle_zygisk_check(&req);
-                            let _ = send_frame(
+                            if let Err(e) = send_frame(
                                 fd,
                                 OpCode::ZygiskCheckAppReply,
                                 &reply.encode(),
                                 &fds,
-                            );
+                            ) {
+                                state.push_log(
+                                    6,
+                                    cred.pid,
+                                    cred.uid,
+                                    "lspd-ipc",
+                                    format!(
+                                        "send_frame failed for {} (fds={}): {e}",
+                                        req.package_name,
+                                        fds.len()
+                                    ),
+                                );
+                            } else if reply.inject {
+                                state.push_log(
+                                    4,
+                                    req.pid,
+                                    req.uid,
+                                    "lspd-ipc",
+                                    format!(
+                                        "inject {} ({} mods, {} fds, flags=0x{:02x})",
+                                        req.package_name,
+                                        reply.modules.len(),
+                                        fds.len(),
+                                        reply.api_flags
+                                    ),
+                                );
+                            }
                         }
                         Err(e) => {
                             let _ = send_frame(fd, OpCode::Error, e.to_string().as_bytes(), &[]);
@@ -362,7 +388,8 @@ mod unix_impl {
         } else {
             unsafe { libc::CMSG_SPACE(fds_bytes_len as u32) as usize }
         };
-        let mut cmsg_buf = vec![0u8; cmsg_space];
+        // Guarantee 8-byte alignment for struct cmsghdr on aarch64
+        let mut cmsg_buf = vec![0u64; (cmsg_space + 7) / 8];
 
         if !fds.is_empty() {
             msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;

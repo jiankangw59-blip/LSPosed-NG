@@ -437,6 +437,7 @@ pub struct ModuleSummary {
     pub min_api_version: u16,
     pub description: String,
     pub init_classes: Vec<String>,
+    pub default_scope: Vec<String>,
     pub scope_count: usize,
     pub static_scope: bool,
 }
@@ -488,6 +489,10 @@ pub struct DaemonStatus {
     pub dex2oat_wrapper_enabled: bool,
     pub socket_path: String,
     pub db_path: String,
+    pub android_version: String,
+    pub android_sdk: String,
+    pub abi: String,
+    pub kernel: String,
     pub memfd_cached_assets: Vec<String>,
 }
 

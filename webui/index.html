@@ -3,160 +3,254 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>LSPosed-NG Manager</title>
+  <title>LSPosed-NG</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo-dot"></div>
+  <header class="appbar">
+    <div class="appbar-left">
+      <button class="icon-btn hidden" id="btn-back" aria-label="返回">
+        <svg viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+      </button>
       <div>
-        <h1>LSPosed-NG</h1>
-        <span class="subtitle" id="header-meta">Rust Native Daemon · API 102</span>
+        <h1 id="page-title">LSPosed-NG</h1>
+        <div class="appbar-sub" id="page-subtitle">Rust Native · API 82 / 100 / 101 / 102</div>
       </div>
     </div>
-    <button class="btn-icon" id="btn-refresh" title="刷新">↻</button>
+    <div class="appbar-actions">
+      <button class="icon-btn" id="btn-refresh" title="刷新">
+        <svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+      </button>
+    </div>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="overview">状态</button>
-    <button class="tab" data-tab="modules">模块</button>
-    <button class="tab" data-tab="logs">日志</button>
-    <button class="tab" data-tab="settings">设置</button>
-  </nav>
-
-  <main class="content">
-    <!-- Overview -->
-    <section id="tab-overview" class="panel active">
-      <div class="hero-card" id="status-hero">
-        <div class="hero-row">
-          <div>
-            <div class="badge ok" id="daemon-state-badge">检测中...</div>
-            <h2 id="fw-title">LSPosed-NG</h2>
-          </div>
-          <div class="api-pill">API <strong id="fw-api">102</strong></div>
+  <main class="main-scroll">
+    <!-- TAB 1: HOME (原版 LSPosed 主页风格) -->
+    <section id="view-home" class="view active">
+      <div class="m3-status-card" id="home-status-card">
+        <div class="status-icon-wrap">
+          <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
         </div>
-        <div class="stats-grid">
-          <div class="stat">
-            <span class="stat-label">守护进程 RSS</span>
-            <span class="stat-val" id="stat-rss">-- MB</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">已启用模块</span>
-            <span class="stat-val" id="stat-mods">--</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">作用域注入</span>
-            <span class="stat-val" id="stat-inj">--</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">零残留跳过</span>
-            <span class="stat-val" id="stat-skip">--</span>
-          </div>
+        <div class="status-body">
+          <div class="status-title" id="home-status-title">检测中...</div>
+          <div class="status-sub" id="home-status-sub">正在连接 Rust lspd 守护进程</div>
+        </div>
+        <div class="status-api-badge">API <span id="home-api-ver">102</span></div>
+      </div>
+
+      <div class="metric-row">
+        <div class="m3-card metric-card">
+          <span class="metric-label">守护进程常驻内存</span>
+          <strong class="metric-value accent" id="m-rss">-- MB</strong>
+          <span class="metric-hint">纯 Rust 原生 · 脱离 ART</span>
+        </div>
+        <div class="m3-card metric-card">
+          <span class="metric-label">已激活模块</span>
+          <strong class="metric-value" id="m-mods">-- / --</strong>
+          <span class="metric-hint">四代 API 按需隔离加载</span>
+        </div>
+        <div class="m3-card metric-card">
+          <span class="metric-label">作用域进程注入</span>
+          <strong class="metric-value ok" id="m-inj">--</strong>
+          <span class="metric-hint">匿名 memfd 注入</span>
+        </div>
+        <div class="m3-card metric-card">
+          <span class="metric-label">非作用域零残留跳过</span>
+          <strong class="metric-value" id="m-skip">--</strong>
+          <span class="metric-hint">zygote 阶段 DLCLOSE</span>
         </div>
       </div>
 
-      <div class="card">
-        <h3>运行时详情</h3>
-        <dl class="kv-list" id="runtime-kv"></dl>
+      <div class="m3-card">
+        <div class="card-title">系统与框架信息</div>
+        <div class="info-list" id="home-sys-info"></div>
       </div>
 
-      <div class="card">
-        <h3>匿名内存缓存 (memfd)</h3>
-        <div class="chip-list" id="memfd-chips"></div>
+      <div class="m3-card">
+        <div class="card-header-row">
+          <div class="card-title">匿名内存缓存 (memfd)</div>
+          <span class="pill-count" id="memfd-count">0</span>
+        </div>
+        <div class="chip-wrap" id="home-memfd-list"></div>
+      </div>
+
+      <div class="m3-card">
+        <div class="card-title">快捷操作</div>
+        <div class="quick-grid">
+          <button class="m3-btn tonal" id="btn-home-rescan">重新扫描模块</button>
+          <button class="m3-btn tonal" id="btn-home-backup">备份配置库</button>
+        </div>
       </div>
     </section>
 
-    <!-- Modules -->
-    <section id="tab-modules" class="panel">
-      <div class="toolbar">
-        <input type="search" id="mod-search" placeholder="搜索模块包名或描述..." />
-        <button class="btn secondary" id="btn-rescan">重新扫描</button>
+    <!-- TAB 2: MODULES (原版模块列表 + 筛选) -->
+    <section id="view-modules" class="view">
+      <div class="search-bar">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input type="search" id="mod-search" placeholder="搜索模块包名或简介..." />
+        <button class="m3-btn small tonal" id="btn-mod-rescan">扫描</button>
       </div>
-      <div id="module-list" class="list-stack"></div>
+
+      <div class="filter-chips" id="mod-filters">
+        <button class="fchip active" data-filter="all">全部</button>
+        <button class="fchip" data-filter="enabled">已启用</button>
+        <button class="fchip" data-filter="disabled">未启用</button>
+        <button class="fchip" data-filter="api102">API 101/102</button>
+        <button class="fchip" data-filter="api100">API 100</button>
+        <button class="fchip" data-filter="api82">API 82</button>
+      </div>
+
+      <div id="module-list" class="stack"></div>
     </section>
 
-    <!-- Scope Drawer / Modal -->
-    <div id="scope-modal" class="modal hidden">
-      <div class="modal-sheet">
-        <div class="modal-header">
-          <div>
-            <h3 id="scope-mod-title">作用域管理</h3>
-            <small id="scope-mod-pkg"></small>
+    <!-- SUB-VIEW: MODULE SCOPE & DETAIL (原版模块作用域二级页) -->
+    <section id="view-scope" class="view">
+      <div class="m3-card scope-header-card">
+        <div class="row-between">
+          <div class="min-w0">
+            <div class="mod-title" id="scope-mod-pkg">--</div>
+            <div class="muted small" id="scope-mod-meta">--</div>
           </div>
-          <button class="btn-icon" id="btn-close-scope">✕</button>
-        </div>
-        <div class="toolbar">
-          <input type="search" id="scope-search" placeholder="筛选应用包名..." />
-          <label class="inline-check">
-            <input type="checkbox" id="chk-system-apps" /> 系统应用
+          <label class="m3-switch">
+            <input type="checkbox" id="scope-mod-enabled" />
+            <span class="slider"></span>
           </label>
         </div>
-        <div id="scope-app-list" class="scope-list"></div>
-        <div class="modal-footer">
-          <button class="btn danger-outline" id="btn-scope-clear">清空</button>
-          <button class="btn primary" id="btn-scope-save">保存作用域</button>
+        <div class="scope-actions-row">
+          <button class="m3-btn small tonal" id="btn-scope-rec">推荐作用域</button>
+          <button class="m3-btn small tonal" id="btn-scope-force-stop">强停已选应用</button>
+          <button class="m3-btn small danger-text" id="btn-scope-clear">清空</button>
         </div>
       </div>
-    </div>
 
-    <!-- Logs & Hook Debug -->
-    <section id="tab-logs" class="panel">
-      <div class="toolbar">
-        <label class="inline-check">
-          <input type="checkbox" id="chk-hook-debug" /> Hook Debug 追踪
-        </label>
-        <div class="btn-group">
-          <button class="btn secondary" id="btn-dump-hooks">导出 Hooks</button>
-          <button class="btn danger-outline" id="btn-clear-logs">清空日志</button>
-        </div>
+      <div class="search-bar">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input type="search" id="scope-search" placeholder="筛选应用包名..." />
       </div>
-      <pre class="log-box" id="log-output">正在加载日志...</pre>
+
+      <div class="filter-chips">
+        <label class="toggle-pill"><input type="checkbox" id="chk-scope-system" /> 显示系统应用</label>
+        <label class="toggle-pill"><input type="checkbox" id="chk-scope-selected" /> 仅看已选</label>
+        <span class="muted small" id="scope-selected-count">已选 0</span>
+      </div>
+
+      <div id="scope-app-list" class="stack"></div>
+
+      <div class="m3-card" style="margin-top:12px;">
+        <div class="card-title">模块元数据</div>
+        <div class="info-list" id="scope-mod-details"></div>
+      </div>
+
+      <div class="fab-bar">
+        <button class="m3-btn primary full" id="btn-scope-save">保存作用域配置</button>
+      </div>
     </section>
 
-    <!-- Settings -->
-    <section id="tab-settings" class="panel">
-      <div class="card">
-        <h3>守护进程与反检测</h3>
-        <div class="setting-row">
-          <div>
-            <div class="setting-title">非作用域进程严格卸载 (DLCLOSE)</div>
-            <div class="setting-desc">未勾选应用在 zygote 阶段直接退出并卸载模块，零内存残留</div>
-          </div>
-          <input type="checkbox" class="switch" id="set-hide-non-scoped" />
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-title">dex2oat 包装器（禁用内联优化）</div>
-            <div class="setting-desc">对标 LSPosed IT，防止 ART AOT 内联导致 Hook 失效</div>
-          </div>
-          <input type="checkbox" class="switch" id="set-dex2oat" />
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-title">详细日志 (Verbose Log)</div>
-            <div class="setting-desc">记录更多注入与模块初始化调试信息</div>
-          </div>
-          <input type="checkbox" class="switch" id="set-verbose" />
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-title">资源 Hook 兼容</div>
-            <div class="setting-desc">按需开启旧版模块的资源替换支持</div>
-          </div>
-          <input type="checkbox" class="switch" id="set-res-hook" />
+    <!-- TAB 3: LOGS (原版日志页 + Hook Debug) -->
+    <section id="view-logs" class="view">
+      <div class="seg-tabs">
+        <button class="seg active" data-logtab="daemon">模块与守护日志</button>
+        <button class="seg" data-logtab="hooks">Hook Debug 追踪</button>
+      </div>
+
+      <div class="search-bar">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+        <input type="search" id="log-search" placeholder="过滤关键字或包名..." />
+        <select id="log-level" class="m3-select">
+          <option value="0">全部级别</option>
+          <option value="4">Info+</option>
+          <option value="5">Warn+</option>
+          <option value="6">Error</option>
+        </select>
+      </div>
+
+      <div class="log-toolbar">
+        <label class="toggle-pill"><input type="checkbox" id="chk-log-auto" /> 自动刷新</label>
+        <label class="toggle-pill"><input type="checkbox" id="chk-hook-debug" /> Hook Debug</label>
+        <div class="row-gap">
+          <button class="m3-btn small tonal" id="btn-log-copy">复制</button>
+          <button class="m3-btn small danger-text" id="btn-log-clear">清空</button>
         </div>
       </div>
 
-      <div class="card">
-        <h3>维护操作</h3>
-        <div class="action-stack">
-          <button class="btn secondary" id="btn-disable-all">禁用全部模块</button>
-          <button class="btn danger" id="btn-soft-reboot">停止守护进程 (软重启准备)</button>
+      <pre class="log-console" id="log-console">正在加载...</pre>
+    </section>
+
+    <!-- TAB 4: SETTINGS (原版设置页完整功能) -->
+    <section id="view-settings" class="view">
+      <div class="m3-card">
+        <div class="card-title">框架与反检测设置</div>
+
+        <div class="pref-row">
+          <div>
+            <div class="pref-title">非作用域进程严格零残留 (DLCLOSE)</div>
+            <div class="pref-desc">未勾选作用域的应用在 zygote 阶段直接卸载本模块，不加载任何 DEX 与 LSPlant</div>
+          </div>
+          <label class="m3-switch"><input type="checkbox" id="set-hide-non-scoped" /><span class="slider"></span></label>
+        </div>
+
+        <div class="pref-row">
+          <div>
+            <div class="pref-title">dex2oat 包装器（禁用内联优化）</div>
+            <div class="pref-desc">对标 LSPosed IT，防止 ART AOT 内联导致方法 Hook 失效</div>
+          </div>
+          <label class="m3-switch"><input type="checkbox" id="set-dex2oat" /><span class="slider"></span></label>
+        </div>
+
+        <div class="pref-row">
+          <div>
+            <div class="pref-title">启用详细日志 (Verbose Logs)</div>
+            <div class="pref-desc">记录注入决策、DEX 加载与模块生命周期的详细调试输出</div>
+          </div>
+          <label class="m3-switch"><input type="checkbox" id="set-verbose" /><span class="slider"></span></label>
+        </div>
+
+        <div class="pref-row">
+          <div>
+            <div class="pref-title">资源 Hook 兼容</div>
+            <div class="pref-desc">按需为旧版 Xposed 模块启用资源替换兼容层</div>
+          </div>
+          <label class="m3-switch"><input type="checkbox" id="set-res-hook" /><span class="slider"></span></label>
+        </div>
+      </div>
+
+      <div class="m3-card">
+        <div class="card-title">备份与维护</div>
+        <div class="stack">
+          <button class="m3-btn tonal full" id="btn-set-backup">备份 modules_config.db 到 /sdcard/Download/</button>
+          <button class="m3-btn tonal full" id="btn-set-disable-all">一键禁用全部模块</button>
+          <button class="m3-btn danger full" id="btn-set-soft-reboot">停止守护进程（软重启准备）</button>
+        </div>
+      </div>
+
+      <div class="m3-card">
+        <div class="card-title">关于 LSPosed-NG</div>
+        <div class="muted small" style="line-height:1.6;">
+          分层混合架构重写版 LSPosed：Rust 纯原生 <code>lspd</code>/<code>lspctl</code>（零 ART 依赖）+ 零 STL 精简 C++ Zygisk 加载器 + 上游最新 LSPlant 引擎 + 四代 API（82 / 100 / 101 / 102）隔离按需加载 + KernelSU / APatch 原生 WebUI。
         </div>
       </div>
     </section>
   </main>
+
+  <!-- 原版 LSPosed 风格 Material 3 底部导航栏 -->
+  <nav class="bottom-nav" id="bottom-nav">
+    <button class="nav-item active" data-tab="home">
+      <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg></span>
+      <span>主页</span>
+    </button>
+    <button class="nav-item" data-tab="modules">
+      <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg></span>
+      <span>模块</span>
+    </button>
+    <button class="nav-item" data-tab="logs">
+      <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg></span>
+      <span>日志</span>
+    </button>
+    <button class="nav-item" data-tab="settings">
+      <span class="nav-pill"><svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></span>
+      <span>设置</span>
+    </button>
+  </nav>
 
   <div id="toast" class="toast hidden"></div>
   <script src="app.js"></script>

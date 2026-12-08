@@ -3,10 +3,15 @@ package org.lsposed.ng.core;
 import android.app.AppComponentFactory;
 import android.content.pm.ApplicationInfo;
 import dalvik.system.InMemoryDexClassLoader;
+import dalvik.system.PathClassLoader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Minimal core bootstrapper (`framework-core.dex`).
@@ -146,6 +151,72 @@ public final class Bootstrap {
         } else {
             installLoadedApkHook();
         }
+        IpcBridge.sendLog(4, "LSPosed-NG",
+                "Bootstrap ready in " + processName + " (bridges=" + ACTIVE_BRIDGES.size()
+                        + ", api102=" + api102Modules.size()
+                        + ", api100=" + api100Modules.size()
+                        + ", api82=" + api82Modules.size() + ")");
+    }
+
+    /**
+     * Creates an anonymous InMemoryDexClassLoader for a module APK ByteBuffer.
+     * Supports both raw DEX buffers and multi-dex APK ZIP archives (extracting all classes*.dex
+     * in memory without touching disk!) while preserving native library search paths.
+     */
+    public static ClassLoader createModuleClassLoader(ByteBuffer apkBuffer, String apkPath, ClassLoader parent) {
+        String libPath = (apkPath != null && !apkPath.isEmpty())
+                ? (apkPath + "!/lib/arm64-v8a:" + apkPath + "!/lib/armeabi-v7a")
+                : null;
+        if (apkBuffer != null && apkBuffer.remaining() >= 4) {
+            ByteBuffer dup = apkBuffer.duplicate();
+            byte b0 = dup.get(0);
+            byte b1 = dup.get(1);
+            byte b2 = dup.get(2);
+            byte b3 = dup.get(3);
+            // Raw DEX magic: "dex\n"
+            if (b0 == 'd' && b1 == 'e' && b2 == 'x' && b3 == '\n') {
+                return buildInMemoryCl(new ByteBuffer[]{dup}, libPath, parent);
+            }
+            // APK / ZIP magic: "PK\x03\x04"
+            if (b0 == 'P' && b1 == 'K' && b2 == 0x03 && b3 == 0x04) {
+                try {
+                    byte[] zipBytes = new byte[dup.remaining()];
+                    dup.get(zipBytes);
+                    List<ByteBuffer> dexList = new ArrayList<>();
+                    try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+                        ZipEntry entry;
+                        byte[] chunk = new byte[16384];
+                        while ((entry = zis.getNextEntry()) != null) {
+                            String name = entry.getName();
+                            if (!entry.isDirectory() && name.startsWith("classes") && name.endsWith(".dex")
+                                    && !name.contains("/")) {
+                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                int n;
+                                while ((n = zis.read(chunk)) > 0) {
+                                    baos.write(chunk, 0, n);
+                                }
+                                dexList.add(ByteBuffer.wrap(baos.toByteArray()));
+                            }
+                            zis.closeEntry();
+                        }
+                    }
+                    if (!dexList.isEmpty()) {
+                        return buildInMemoryCl(dexList.toArray(new ByteBuffer[0]), libPath, parent);
+                    }
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(5, "LSPosed-NG",
+                            "In-memory APK DEX extraction fallback for " + apkPath + ": " + t);
+                }
+            }
+        }
+        return new PathClassLoader(apkPath != null ? apkPath : "", libPath, parent);
+    }
+
+    private static ClassLoader buildInMemoryCl(ByteBuffer[] dexBuffers, String libPath, ClassLoader parent) {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            return new InMemoryDexClassLoader(dexBuffers, libPath, parent);
+        }
+        return new InMemoryDexClassLoader(dexBuffers, parent);
     }
 
     private static ApiLayerBridge instantiateBridge(ClassLoader cl, String className) {

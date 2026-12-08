@@ -40,7 +40,7 @@ if [ -n "$ABI64" ]; then
     mv "$MODPATH/bin/dex2oat_wrapper" "$MODPATH/bin/dex2oat64"
 fi
 
-if [ -n "$ABI32" ] && unzip -l "$ZIPFILE" "lib/$ABI32/libzygisk_loader.so" >/dev/null 2>&1; then
+if [ -n "$ABI32" ] && unzip -l "$ZIPFILE" 2>/dev/null | grep -q "lib/$ABI32/libzygisk_loader.so"; then
   mkdir -p "$MODPATH/lib/$ABI32"
   unzip -o -j "$ZIPFILE" "lib/$ABI32/libzygisk_loader.so" -d "$MODPATH/zygisk" >&2 && \
     mv "$MODPATH/zygisk/libzygisk_loader.so" "$MODPATH/zygisk/$ABI32.so"

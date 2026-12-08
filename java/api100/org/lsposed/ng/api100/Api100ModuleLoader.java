@@ -34,13 +34,8 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
 
         for (Bootstrap.ModuleSpec spec : modules) {
             try {
-                ClassLoader modCl;
-                if (spec.apkBuffer != null) {
-                    modCl = new InMemoryDexClassLoader(
-                            new ByteBuffer[]{spec.apkBuffer}, api100ClassLoader);
-                } else {
-                    modCl = new PathClassLoader(spec.apkPath, api100ClassLoader);
-                }
+                ClassLoader modCl = Bootstrap.createModuleClassLoader(
+                        spec.apkBuffer, spec.apkPath, api100ClassLoader);
 
                 Api100XposedImpl impl = new Api100XposedImpl(spec.packageName, spec.apkPath);
                 for (String clsName : spec.initClasses) {

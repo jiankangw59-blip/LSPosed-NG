@@ -345,6 +345,12 @@ impl DaemonState {
                     dex2oat_wrapper_enabled: guard.settings.dex2oat_wrapper,
                     socket_path: self.socket_path.to_string_lossy().into_owned(),
                     db_path: self.db_path.to_string_lossy().into_owned(),
+                    android_version: read_prop("ro.build.version.release"),
+                    android_sdk: read_prop("ro.build.version.sdk"),
+                    abi: read_prop("ro.product.cpu.abi"),
+                    kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
                     memfd_cached_assets: guard.memfd.keys(),
                 };
                 CtlResponse::ok(status)
@@ -393,6 +399,7 @@ impl DaemonState {
                         min_api_version: meta.map(|m| m.min_api_version).unwrap_or(82),
                         description: meta.map(|m| m.description.clone()).unwrap_or_default(),
                         init_classes: meta.map(|m| m.init_classes.clone()).unwrap_or_default(),
+                        default_scope: meta.map(|m| m.default_scope.clone()).unwrap_or_default(),
                         scope_count,
                         static_scope: meta.map(|m| m.static_scope).unwrap_or(false),
                     });
@@ -415,6 +422,7 @@ impl DaemonState {
                     min_api_version: meta.map(|m| m.min_api_version).unwrap_or(82),
                     description: meta.map(|m| m.description.clone()).unwrap_or_default(),
                     init_classes: meta.map(|m| m.init_classes.clone()).unwrap_or_default(),
+                    default_scope: meta.map(|m| m.default_scope.clone()).unwrap_or_default(),
                     scope_count: scope.len(),
                     static_scope: meta.map(|m| m.static_scope).unwrap_or(false),
                 };
@@ -606,6 +614,16 @@ fn preload_framework_assets(module_dir: &Path, cache: &mut MemfdCache) {
             let _ = cache.load_file(&format!("bridge:{}", abi.dir_name()), &p);
         }
     }
+}
+
+fn read_prop(name: &str) -> String {
+    std::process::Command::new("/system/bin/getprop")
+        .arg(name)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn read_self_rss_kb() -> u64 {
