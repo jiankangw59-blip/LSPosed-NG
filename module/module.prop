@@ -1,0 +1,6 @@
+id=zygisk_lsposed
+name=LSPosed-NG
+version=v3.0.0-ng (8000)
+versionCode=8000
+author=LSPosed-NG Contributors
+description=Layered hybrid rewrite of LSPosed (Rust native lspd/lspctl, slim C++ Zygisk + LSPlant, decoupled Java API 82/102, KernelSU/APatch WebUI). Supports Android 9 ~ 17.

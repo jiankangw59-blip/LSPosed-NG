@@ -1,0 +1,206 @@
+name: Build LSPosed-NG (arm64-v8a)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ANDROID_NDK_VERSION: "30.0.16248370"
+  ANDROID_CMAKE_VERSION: "3.31.6"
+  DOBBY_VERSION: "1.2"
+
+jobs:
+  rust-daemon-cli:
+    name: Rust lspd & lspctl (test + arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run host unit tests (protocol, SQLite DB, APK scanner)
+        run: cargo test --workspace
+
+      - name: Cross-compile lspd & lspctl for aarch64-linux-android
+        run: |
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_HOME/ndk-bundle}"
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android28-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
+          cargo build --release --target aarch64-linux-android -p lspd -p lspctl
+          mkdir -p dist/rust/arm64-v8a
+          cp target/aarch64-linux-android/release/lspd dist/rust/arm64-v8a/
+          cp target/aarch64-linux-android/release/lspctl dist/rust/arm64-v8a/
+          "$TOOLCHAIN/llvm-strip" --strip-all dist/rust/arm64-v8a/lspd dist/rust/arm64-v8a/lspctl
+          ls -lh dist/rust/arm64-v8a/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-arm64-v8a
+          path: dist/rust/arm64-v8a
+
+  java-dex:
+    name: Decoupled Java DEX (core + API 82 + API 102)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build decoupled DEX files
+        run: |
+          chmod +x scripts/build_dex.sh
+          bash scripts/build_dex.sh dist/dex
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: java-dex
+          path: dist/dex
+
+  native-arm64:
+    name: Slim C++ Zygisk + LSPlant + dex2oat (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (for upstream LSPlant Gradle build)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }} & CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Fetch & build upstream LSPlant (standalone, arm64-v8a)
+        run: |
+          git clone --depth 1 --recursive https://github.com/LSPosed/LSPlant.git third_party/lsplant
+          # Restrict ABI filter to arm64-v8a for fast CI iteration
+          sed -i 's/abiFilters("armeabi-v7a", "arm64-v8a", "x86", "x86_64", "riscv64")/abiFilters("arm64-v8a")/' \
+            third_party/lsplant/lsplant/build.gradle.kts
+          cd third_party/lsplant
+          ./gradlew :lsplant:assembleStandalone --no-daemon
+
+      - name: Download Dobby & LSPlant libcxx static prefabs from Maven Central
+        run: |
+          mkdir -p third_party/dobby third_party/libcxx
+          curl -fsSL "https://repo1.maven.org/maven2/io/github/vvb2060/ndk/dobby/${DOBBY_VERSION}/dobby-${DOBBY_VERSION}.aar" \
+            -o third_party/dobby/dobby.aar
+          unzip -qo third_party/dobby/dobby.aar -d third_party/dobby/extracted
+
+          curl -fsSL "https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx/${ANDROID_NDK_VERSION}/libcxx-${ANDROID_NDK_VERSION}.aar" \
+            -o third_party/libcxx/libcxx.aar
+          unzip -qo third_party/libcxx/libcxx.aar -d third_party/libcxx/extracted
+
+      - name: Build slim C++ Zygisk loader, LSPlant bridge, preload & dex2oat
+        run: |
+          NDK="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
+          CMAKE_BIN="$ANDROID_HOME/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake"
+          NINJA_BIN="$ANDROID_HOME/cmake/${ANDROID_CMAKE_VERSION}/bin/ninja"
+
+          LSPLANT_A="$(find third_party/lsplant/lsplant/build -name 'liblsplant_static.a' | head -n 1)"
+          DEXBUILDER_A="$(find third_party/lsplant/lsplant/build -name 'libdex_builder_static.a' | head -n 1)"
+          DOBBY_INC="$(find third_party/dobby/extracted -type d -name 'include' | head -n 1)"
+          DOBBY_A="$(find third_party/dobby/extracted -path '*arm64-v8a*' -name '*.a' | head -n 1)"
+          LIBCXX_INC="$(find third_party/libcxx/extracted -type d -name 'include' | head -n 1)"
+          LIBCXX_A="$(find third_party/libcxx/extracted -path '*arm64-v8a*' -name '*.a' | head -n 1)"
+
+          echo "LSPLANT_A=$LSPLANT_A"
+          echo "DEXBUILDER_A=$DEXBUILDER_A"
+          echo "DOBBY_A=$DOBBY_A"
+          echo "LIBCXX_INC=$LIBCXX_INC"
+          echo "LIBCXX_A=$LIBCXX_A"
+
+          "$CMAKE_BIN" -S native -B native/build-arm64 -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=none \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLSPLANT_INCLUDE_DIR="$PWD/third_party/lsplant/lsplant/src/main/jni/include" \
+            -DLSPLANT_STATIC_LIB="$PWD/$LSPLANT_A" \
+            -DDEX_BUILDER_STATIC_LIB="$PWD/$DEXBUILDER_A" \
+            -DLSPLANT_CXX_INCLUDE_DIR="$PWD/$LIBCXX_INC" \
+            -DLSPLANT_CXX_STATIC_LIB="$PWD/$LIBCXX_A" \
+            -DDOBBY_INCLUDE_DIR="$PWD/$DOBBY_INC" \
+            -DDOBBY_STATIC_LIB="$PWD/$DOBBY_A"
+
+          "$CMAKE_BIN" --build native/build-arm64 -j"$(nproc)"
+
+          mkdir -p dist/native/arm64-v8a
+          cp native/build-arm64/libzygisk_loader.so \
+             native/build-arm64/liblspd_bridge.so \
+             native/build-arm64/libpreload.so \
+             native/build-arm64/dex2oat_wrapper \
+             dist/native/arm64-v8a/
+
+          echo "=== Verify ZERO libc++_shared.so dependency ==="
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for bin in dist/native/arm64-v8a/*; do
+            echo "--- $bin ---"
+            "$READELF" -d "$bin" | grep NEEDED || true
+            if "$READELF" -d "$bin" | grep -q "libc++_shared.so"; then
+              echo "ERROR: $bin unexpectedly depends on libc++_shared.so!" >&2
+              exit 1
+            fi
+          done
+          ls -lh dist/native/arm64-v8a/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-arm64-v8a
+          path: dist/native/arm64-v8a
+
+  package-release:
+    name: Package Magisk / KernelSU / APatch Module ZIP
+    needs: [rust-daemon-cli, java-dex, native-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-arm64-v8a
+          path: dist/rust/arm64-v8a
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: java-dex
+          path: dist/dex
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-arm64-v8a
+          path: dist/native/arm64-v8a
+
+      - name: Assemble flashable module ZIP
+        run: |
+          chmod +x scripts/package_module.sh
+          bash scripts/package_module.sh dist
+
+      - name: Upload flashable module ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: LSPosed-NG-v3.0.0-arm64-v8a-release
+          path: dist/LSPosed-NG-v3.0.0-arm64-v8a-release.zip

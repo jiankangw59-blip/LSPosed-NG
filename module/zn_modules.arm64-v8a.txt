@@ -1,0 +1,3 @@
+path=/system_ext/bin/hyos_spawner companion zygisk/arm64-v8a.so
+name=artd companion zygisk/arm64-v8a.so
+name=installd companion zygisk/arm64-v8a.so

@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>LSPosed-NG Manager</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>LSPosed-NG</h1>
+        <span class="subtitle" id="header-meta">Rust Native Daemon · API 102</span>
+      </div>
+    </div>
+    <button class="btn-icon" id="btn-refresh" title="刷新">↻</button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview">状态</button>
+    <button class="tab" data-tab="modules">模块</button>
+    <button class="tab" data-tab="logs">日志</button>
+    <button class="tab" data-tab="settings">设置</button>
+  </nav>
+
+  <main class="content">
+    <!-- Overview -->
+    <section id="tab-overview" class="panel active">
+      <div class="hero-card" id="status-hero">
+        <div class="hero-row">
+          <div>
+            <div class="badge ok" id="daemon-state-badge">检测中...</div>
+            <h2 id="fw-title">LSPosed-NG</h2>
+          </div>
+          <div class="api-pill">API <strong id="fw-api">102</strong></div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat">
+            <span class="stat-label">守护进程 RSS</span>
+            <span class="stat-val" id="stat-rss">-- MB</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">已启用模块</span>
+            <span class="stat-val" id="stat-mods">--</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">作用域注入</span>
+            <span class="stat-val" id="stat-inj">--</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">零残留跳过</span>
+            <span class="stat-val" id="stat-skip">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>运行时详情</h3>
+        <dl class="kv-list" id="runtime-kv"></dl>
+      </div>
+
+      <div class="card">
+        <h3>匿名内存缓存 (memfd)</h3>
+        <div class="chip-list" id="memfd-chips"></div>
+      </div>
+    </section>
+
+    <!-- Modules -->
+    <section id="tab-modules" class="panel">
+      <div class="toolbar">
+        <input type="search" id="mod-search" placeholder="搜索模块包名或描述..." />
+        <button class="btn secondary" id="btn-rescan">重新扫描</button>
+      </div>
+      <div id="module-list" class="list-stack"></div>
+    </section>
+
+    <!-- Scope Drawer / Modal -->
+    <div id="scope-modal" class="modal hidden">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <div>
+            <h3 id="scope-mod-title">作用域管理</h3>
+            <small id="scope-mod-pkg"></small>
+          </div>
+          <button class="btn-icon" id="btn-close-scope">✕</button>
+        </div>
+        <div class="toolbar">
+          <input type="search" id="scope-search" placeholder="筛选应用包名..." />
+          <label class="inline-check">
+            <input type="checkbox" id="chk-system-apps" /> 系统应用
+          </label>
+        </div>
+        <div id="scope-app-list" class="scope-list"></div>
+        <div class="modal-footer">
+          <button class="btn danger-outline" id="btn-scope-clear">清空</button>
+          <button class="btn primary" id="btn-scope-save">保存作用域</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Logs & Hook Debug -->
+    <section id="tab-logs" class="panel">
+      <div class="toolbar">
+        <label class="inline-check">
+          <input type="checkbox" id="chk-hook-debug" /> Hook Debug 追踪
+        </label>
+        <div class="btn-group">
+          <button class="btn secondary" id="btn-dump-hooks">导出 Hooks</button>
+          <button class="btn danger-outline" id="btn-clear-logs">清空日志</button>
+        </div>
+      </div>
+      <pre class="log-box" id="log-output">正在加载日志...</pre>
+    </section>
+
+    <!-- Settings -->
+    <section id="tab-settings" class="panel">
+      <div class="card">
+        <h3>守护进程与反检测</h3>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">非作用域进程严格卸载 (DLCLOSE)</div>
+            <div class="setting-desc">未勾选应用在 zygote 阶段直接退出并卸载模块，零内存残留</div>
+          </div>
+          <input type="checkbox" class="switch" id="set-hide-non-scoped" />
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">dex2oat 包装器（禁用内联优化）</div>
+            <div class="setting-desc">对标 LSPosed IT，防止 ART AOT 内联导致 Hook 失效</div>
+          </div>
+          <input type="checkbox" class="switch" id="set-dex2oat" />
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">详细日志 (Verbose Log)</div>
+            <div class="setting-desc">记录更多注入与模块初始化调试信息</div>
+          </div>
+          <input type="checkbox" class="switch" id="set-verbose" />
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">资源 Hook 兼容</div>
+            <div class="setting-desc">按需开启旧版模块的资源替换支持</div>
+          </div>
+          <input type="checkbox" class="switch" id="set-res-hook" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>维护操作</h3>
+        <div class="action-stack">
+          <button class="btn secondary" id="btn-disable-all">禁用全部模块</button>
+          <button class="btn danger" id="btn-soft-reboot">停止守护进程 (软重启准备)</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+# Build outputs
+/target/
+/build/
+/out/
+/dist/
+native/build*/
+native/third_party/lsplant-src/
+native/third_party/dobby-src/
+java/build/
+*.zip
+*.dex
+*.so
+*.a
+*.o
+*.class
+*.apk
+*.aar
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.log

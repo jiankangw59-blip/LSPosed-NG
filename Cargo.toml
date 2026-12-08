@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/lspd",
+    "crates/lspctl",
+]
+
+[workspace.package]
+version = "3.0.0-ng"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["LSPosed-NG Contributors"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
