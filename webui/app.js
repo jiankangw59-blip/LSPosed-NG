@@ -364,11 +364,13 @@ async function refreshLogs() {
 
     if (currentLogTab === "logcat") {
       try {
-        const raw = await ksuExec("logcat -d -t 300 -s LSPosed-NG:* LSPosed-Bridge:*");
+        const raw = await ksuExec(
+          "if [ -s /data/adb/lspd/log/modules_ng.log ]; then tail -n 500 /data/adb/lspd/log/modules_ng.log; else logcat -d -t 300 -s LSPosed-NG:* LSPosed-Bridge:* Xposed:*; fi"
+        );
         const lines = raw.split("\n").filter((l) => !q || l.toLowerCase().includes(q));
         lastRenderedLogs = lines.join("\n").trim() || "暂无模块运行日志";
       } catch (_) {
-        lastRenderedLogs = "仅在真机 KernelSU/APatch 环境中可读取实时 Logcat";
+        lastRenderedLogs = "仅在真机 KernelSU/APatch 环境中可读取模块日志";
       }
     } else if (currentLogTab === "daemon") {
       const logs = (await ctl({ cmd: "logs_tail", limit: 400 })) || [];

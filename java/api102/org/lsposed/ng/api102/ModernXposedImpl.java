@@ -26,10 +26,16 @@ import org.lsposed.ng.core.RemotePreferences;
 public final class ModernXposedImpl implements XposedInterface {
     private final String modulePackage;
     private final ApplicationInfo moduleAppInfo;
+    private final boolean defaultProtective;
     private final CopyOnWriteArrayList<HookHandle> activeHandles = new CopyOnWriteArrayList<>();
 
     public ModernXposedImpl(String modulePackage, String apkPath) {
+        this(modulePackage, apkPath, false);
+    }
+
+    public ModernXposedImpl(String modulePackage, String apkPath, boolean defaultProtective) {
         this.modulePackage = modulePackage;
+        this.defaultProtective = defaultProtective;
         ApplicationInfo ai = new ApplicationInfo();
         ai.packageName = modulePackage;
         ai.sourceDir = apkPath != null ? apkPath : "";
@@ -67,12 +73,12 @@ public final class ModernXposedImpl implements XposedInterface {
 
     @Override
     public String getFrameworkName() {
-        return "LSPosed-NG";
+        return "LSPosed";
     }
 
     @Override
     public String getFrameworkVersion() {
-        return "3.0.0-ng";
+        return "2.2.2-ng";
     }
 
     @Override
@@ -145,8 +151,8 @@ public final class ModernXposedImpl implements XposedInterface {
     @Override
     public void log(int priority, String tag, String msg) {
         String effectiveTag = tag != null ? tag : modulePackage;
-        Log.println(priority, effectiveTag, msg != null ? msg : "");
-        IpcBridge.sendLog(priority, effectiveTag, msg != null ? msg : "");
+        String body = "[" + effectiveTag + "] " + (msg != null ? msg : "");
+        IpcBridge.sendLog(priority, "LSPosed-Bridge", body);
     }
 
     @Override
@@ -155,10 +161,10 @@ public final class ModernXposedImpl implements XposedInterface {
         log(priority, tag, full);
     }
 
-    private static HookBridge.ExceptionPolicy mapPolicy(ExceptionMode mode) {
+    private HookBridge.ExceptionPolicy mapPolicy(ExceptionMode mode) {
         if (mode == ExceptionMode.PROTECTIVE) return HookBridge.ExceptionPolicy.PROTECTIVE;
         if (mode == ExceptionMode.PASSTHROUGH) return HookBridge.ExceptionPolicy.PASSTHROUGH;
-        return HookBridge.ExceptionPolicy.DEFAULT;
+        return defaultProtective ? HookBridge.ExceptionPolicy.PROTECTIVE : HookBridge.ExceptionPolicy.DEFAULT;
     }
 
     private static final class ChainAdapter implements Chain {

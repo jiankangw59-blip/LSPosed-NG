@@ -158,13 +158,24 @@ impl DaemonState {
             .modules_for_target(&req.package_name, user_id, req.is_system_server)
         {
             Ok(list) => list,
-            Err(_) => {
-                self.skipped_non_scoped.fetch_add(1, Ordering::Relaxed);
-                return (ZygiskCheckReply::skip(), Vec::new());
-            }
+            Err(_) => Vec::new(),
         };
 
-        if matched.is_empty() {
+        // Original LSPosed parity: when an enabled Xposed module's OWN app launches,
+        // inject SelfXposedService (IXposedService Binder + MODE_WORLD_READABLE) so the module
+        // UI sees "LSPosed 已连接 / 模块已激活" and can read/write RemotePreferences & scope!
+        let self_module_row = if !req.is_system_server {
+            guard
+                .db
+                .get_module(&req.package_name)
+                .ok()
+                .flatten()
+                .filter(|r| r.enabled)
+        } else {
+            None
+        };
+
+        if matched.is_empty() && self_module_row.is_none() {
             self.skipped_non_scoped.fetch_add(1, Ordering::Relaxed);
             return (ZygiskCheckReply::skip(), Vec::new());
         }
@@ -181,16 +192,18 @@ impl DaemonState {
         if guard.settings.enable_resources_hook {
             flags |= api_flags::ENABLE_RESOURCES_HOOK;
         }
+        if self_module_row.is_some() {
+            flags |= api_flags::IS_SELF_MODULE;
+        }
 
         // Collect module metadata and determine exact API layers needed (82 vs 100–102)
-        let mut resolved = Vec::with_capacity(matched.len());
+        let mut resolved = Vec::with_capacity(matched.len() + usize::from(self_module_row.is_some()));
         for row in matched {
             let meta = if let Some(cached) = guard.module_meta.get(&row.module_pkg_name).cloned() {
                 Some(cached)
             } else if let Some(parsed) =
                 inspect_module_apk(&row.module_pkg_name, Path::new(&row.apk_path))
             {
-                // Cache freshly parsed metadata (important for incfs APKs mounted after post-fs-data)
                 guard
                     .module_meta
                     .insert(row.module_pkg_name.clone(), parsed.clone());
@@ -207,6 +220,9 @@ impl DaemonState {
                 if m.supports_hot_reload {
                     mf |= 1 << 1;
                 }
+                if m.protective_exception_mode {
+                    mf |= 1 << 2;
+                }
                 (m.api_version, mf, m.init_classes.join("\n"))
             } else {
                 (82, 0, String::new())
@@ -222,12 +238,37 @@ impl DaemonState {
             resolved.push((row, api_ver, mod_flags, init_classes));
         }
 
+        // If this process is an enabled module's own app and isn't already in `resolved`,
+        // append a lightweight self-descriptor (init_classes="" so it doesn't hook itself unless scoped,
+        // while delivering its prefs + scope list for SelfXposedService!).
+        let self_scope_list: Option<String> = if let Some(self_row) = self_module_row {
+            let scope_rows = guard
+                .db
+                .list_scope(&self_row.module_pkg_name, None)
+                .unwrap_or_default();
+            let joined = scope_rows
+                .into_iter()
+                .map(|s| s.app_pkg_name)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !resolved.iter().any(|(r, _, _, _)| r.module_pkg_name == self_row.module_pkg_name) {
+                resolved.push((self_row, 102, 0, String::new()));
+            }
+            Some(joined)
+        } else {
+            None
+        };
+
         let core_dex = guard
             .fw_dex_bytes
             .get("framework-core.dex")
             .cloned()
             .unwrap_or_default();
-        let api82_dex = if (flags & api_flags::NEED_API_82) != 0 {
+        // Always include framework-api82.dex (32 KB) whenever ANY module injects,
+        // so hybrid API 100/101/102 modules (e.g. me.feimeng.vip, ShortX, YukiHookAPI)
+        // can also call de.robv.android.xposed.XposedBridge / XposedHelpers just like LSPosed v2.2.2!
+        let need_any_api = (flags & (api_flags::NEED_API_82 | api_flags::NEED_API_100 | api_flags::NEED_API_102)) != 0;
+        let api82_dex = if need_any_api {
             guard
                 .fw_dex_bytes
                 .get("framework-api82.dex")
@@ -288,7 +329,7 @@ impl DaemonState {
 
         for (row, api_version, mod_flags, init_classes) in resolved {
             let mut dex_blobs = Vec::new();
-            if total_inline_dex_bytes < MAX_INLINE_DEX_TOTAL {
+            if !init_classes.is_empty() && total_inline_dex_bytes < MAX_INLINE_DEX_TOTAL {
                 if let Ok(meta) = std::fs::metadata(&row.apk_path) {
                     if (meta.len() as usize) <= MAX_INLINE_DEX_PER_MOD {
                         let extracted = extract_apk_dex_blobs(Path::new(&row.apk_path));
@@ -301,11 +342,21 @@ impl DaemonState {
                 }
             }
 
-            // Collect XML prefs (<misc_path>/prefs/<mod>/ first, then /data/user/...)
-            // AND append SQLite `module_configs` blobs so both sources merge cleanly in Java!
-            let mut prefs = collect_module_prefs(&row.module_pkg_name, user_id, misc_path.as_deref());
+            // Collect XML prefs (<misc_path>/prefs/<mod>/ first, then /data/user/...),
+            // overlay SQLite `module_configs`, then overlay any SelfXposedService live edits (`__lspn_rp_*.xml`)!
+            let (mut prefs, live_overrides) =
+                collect_module_prefs(&row.module_pkg_name, user_id, misc_path.as_deref());
             if let Some(db_prefs) = sqlite_prefs.remove(&row.module_pkg_name) {
                 prefs.extend(db_prefs);
+            }
+            prefs.extend(live_overrides);
+            if row.module_pkg_name == req.package_name {
+                if let Some(ref scope_str) = self_scope_list {
+                    prefs.push(PreloadedPrefBlob {
+                        group_name: "__lspn_self_scope__".to_string(),
+                        content: scope_str.clone(),
+                    });
+                }
             }
 
             descriptors.push(InjectedModuleDescriptor {
@@ -706,16 +757,16 @@ fn b64_encode(input: &[u8]) -> String {
 }
 
 /// Collect all Android `shared_prefs/*.xml` files for `module_pkg` as root:
-///   1. Original LSPosed `misc_path/prefs/<module_pkg>/*.xml` (MODE_WORLD_READABLE prefs!)
-///   2. `/data/user/<uid>/<module_pkg>/shared_prefs/*.xml`
-///   3. `/data/user_de/<uid>/<module_pkg>/shared_prefs/*.xml`
-///   4. `/data/data/<module_pkg>/shared_prefs/*.xml`
+///   Returns `(base_xml_prefs, live_override_xml_prefs)` where `live_override_xml_prefs`
+///   (`__lspn_rp_<group>.xml` written by `SelfXposedService`) are applied AFTER SQLite
+///   `module_configs` so user edits inside module UI apps take effect immediately!
 fn collect_module_prefs(
     module_pkg: &str,
     user_id: i32,
     misc_path: Option<&str>,
-) -> Vec<PreloadedPrefBlob> {
+) -> (Vec<PreloadedPrefBlob>, Vec<PreloadedPrefBlob>) {
     let mut out = Vec::new();
+    let mut overrides = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut dirs = Vec::with_capacity(4);
     if let Some(mp) = misc_path {
@@ -739,15 +790,25 @@ fn collect_module_prefs(
             if !fname.ends_with(".xml") {
                 continue;
             }
-            let group = fname.trim_end_matches(".xml").to_string();
-            if !seen.insert(group.clone()) {
-                continue;
-            }
-            // Cap individual pref XML at 512 KiB to avoid bloat
             if let Ok(meta) = path.metadata() {
                 if meta.len() > 512 * 1024 {
                     continue;
                 }
+            }
+            let raw_group = fname.trim_end_matches(".xml");
+            if let Some(ov_group) = raw_group.strip_prefix("__lspn_rp_") {
+                let decoded_group = ov_group.replace("__SLASH__", "/").replace("__BSLASH__", "\\");
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    overrides.push(PreloadedPrefBlob {
+                        group_name: decoded_group,
+                        content,
+                    });
+                }
+                continue;
+            }
+            let group = raw_group.to_string();
+            if !seen.insert(group.clone()) {
+                continue;
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
                 out.push(PreloadedPrefBlob {
@@ -757,7 +818,7 @@ fn collect_module_prefs(
             }
         }
     }
-    out
+    (out, overrides)
 }
 
 fn read_prop(name: &str) -> String {

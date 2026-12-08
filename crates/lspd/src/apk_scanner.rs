@@ -16,6 +16,7 @@ pub struct ParsedModuleMeta {
     pub min_api_version: u16,
     pub static_scope: bool,
     pub supports_hot_reload: bool,
+    pub protective_exception_mode: bool,
     pub description: String,
     pub init_classes: Vec<String>,
     pub default_scope: Vec<String>,
@@ -44,8 +45,13 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
             .unwrap_or(false);
         let supports_hot_reload = props
             .get("hotReload")
+            .or_else(|| props.get("autoHotReload"))
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(target_api >= 102);
+        let protective_exception_mode = props
+            .get("exceptionMode")
+            .map(|v| v.eq_ignore_ascii_case("protective"))
+            .unwrap_or(false);
         let description = props.get("description").cloned().unwrap_or_default();
 
         let init_classes = read_zip_text(&mut zip, "META-INF/xposed/java_init.list")
@@ -63,6 +69,7 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
                 min_api_version: min_api,
                 static_scope,
                 supports_hot_reload,
+                protective_exception_mode,
                 description,
                 init_classes,
                 default_scope,
@@ -84,6 +91,7 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
                 min_api_version: 82,
                 static_scope: false,
                 supports_hot_reload: false,
+                protective_exception_mode: false,
                 description: String::new(),
                 init_classes,
                 default_scope,

@@ -71,6 +71,7 @@ pub mod api_flags {
     pub const VERBOSE_LOG: u8 = 1 << 3;
     pub const ENABLE_RESOURCES_HOOK: u8 = 1 << 4;
     pub const NEED_API_100: u8 = 1 << 5;
+    pub const IS_SELF_MODULE: u8 = 1 << 6;
 }
 
 /// Target ABI enum matching `native/common/ipc_protocol.h`.

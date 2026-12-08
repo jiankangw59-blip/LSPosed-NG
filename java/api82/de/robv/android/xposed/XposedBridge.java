@@ -26,13 +26,11 @@ public final class XposedBridge {
     }
 
     public static void log(String text) {
-        Log.i("LSPosed-Bridge", text != null ? text : "null");
         IpcBridge.sendLog(4, "LSPosed-Bridge", text != null ? text : "null");
     }
 
     public static void log(Throwable t) {
         String s = Log.getStackTraceString(t);
-        Log.e("LSPosed-Bridge", s);
         IpcBridge.sendLog(6, "LSPosed-Bridge", s);
     }
 

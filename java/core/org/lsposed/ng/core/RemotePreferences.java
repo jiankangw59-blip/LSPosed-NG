@@ -6,6 +6,7 @@ import android.util.Xml;
 import java.io.ByteArrayInputStream;
 import java.io.ObjectInputStream;
 import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,6 +42,20 @@ public final class RemotePreferences implements SharedPreferences {
                 map.computeIfAbsent(groups[i], k -> new CopyOnWriteArrayList<>()).add(contents[i]);
             }
         }
+    }
+
+    public static List<String> getPreloadedSelfScope(String modulePkg) {
+        List<String> blobs = findPreloaded(modulePkg, "__lspn_self_scope__");
+        if (blobs == null || blobs.isEmpty()) return Collections.emptyList();
+        List<String> out = new ArrayList<>();
+        for (String b : blobs) {
+            if (b == null) continue;
+            for (String line : b.split("\n")) {
+                String t = line.trim();
+                if (!t.isEmpty() && !out.contains(t)) out.add(t);
+            }
+        }
+        return out;
     }
 
     public RemotePreferences(String modulePkg, String group) {

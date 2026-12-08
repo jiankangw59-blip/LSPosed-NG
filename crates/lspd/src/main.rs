@@ -83,8 +83,82 @@ fn main() {
         );
     });
 
+    // Lightweight persistent module log collector: streams LSPosed-NG / LSPosed-Bridge / Xposed
+    // logcat lines into `/data/adb/lspd/log/modules_ng.log` (2 MiB rotated) AND daemon ring buffer
+    // so sandboxed app logs and exceptions are NEVER lost when logcat rotates.
+    let log_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        run_logcat_collector(log_state);
+    });
+
     if let Err(e) = uds::run_epoll_server(state) {
         eprintln!("lspd server error: {e}");
         std::process::exit(1);
+    }
+}
+
+fn run_logcat_collector(state: Arc<DaemonState>) {
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let log_file_path = state.data_dir.join("log").join("modules_ng.log");
+    let _ = std::fs::create_dir_all(state.data_dir.join("log"));
+
+    loop {
+        if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(mut child) = Command::new("/system/bin/logcat")
+            .args(["-v", "time", "-s", "LSPosed-NG:*", "LSPosed-Bridge:*", "Xposed:*"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        };
+
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = child.kill();
+                    return;
+                }
+                if line.starts_with("---------") || line.trim().is_empty() {
+                    continue;
+                }
+                // Rotate at 2 MiB
+                if let Ok(meta) = std::fs::metadata(&log_file_path) {
+                    if meta.len() > 2 * 1024 * 1024 {
+                        let old = state.data_dir.join("log").join("modules_ng.log.old");
+                        let _ = std::fs::rename(&log_file_path, old);
+                    }
+                }
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file_path) {
+                    let _ = writeln!(f, "{line}");
+                }
+                // Parse priority char from `MM-DD HH:MM:SS.mmm L/Tag( PID): msg`
+                let level = line
+                    .split_whitespace()
+                    .nth(2)
+                    .and_then(|s| s.as_bytes().first().copied())
+                    .map(|b| match b {
+                        b'V' => 2,
+                        b'D' => 3,
+                        b'I' => 4,
+                        b'W' => 5,
+                        b'E' => 6,
+                        b'F' => 7,
+                        _ => 4,
+                    })
+                    .unwrap_or(4);
+                state.push_log(level, 0, 0, "modlog", line);
+            }
+        }
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_secs(2));
     }
 }

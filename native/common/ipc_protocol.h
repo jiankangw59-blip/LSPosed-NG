@@ -36,6 +36,7 @@ enum LspnApiFlags : uint8_t {
     LSPN_FLAG_VERBOSE_LOG          = 1u << 3,
     LSPN_FLAG_ENABLE_RES_HOOK      = 1u << 4,
     LSPN_FLAG_NEED_API_100         = 1u << 5,
+    LSPN_FLAG_IS_SELF_MODULE       = 1u << 6,
 };
 
 enum LspnTargetAbi : uint8_t {

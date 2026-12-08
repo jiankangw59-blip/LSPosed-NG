@@ -37,18 +37,21 @@ public final class Bootstrap {
     public static final int FLAG_HOOK_DEBUG = 1 << 2;
     public static final int FLAG_VERBOSE_LOG = 1 << 3;
     public static final int FLAG_NEED_API_100 = 1 << 5;
+    public static final int FLAG_IS_SELF_MODULE = 1 << 6;
 
     public static final class ModuleSpec {
         public final String packageName;
         public final String apkPath;
         public final String[] initClasses;
         public final int apiVersion;
+        public final int modFlags;
         public final ByteBuffer[] dexBuffers;
 
-        public ModuleSpec(String packageName, String apkPath, String initList, int apiVersion, ByteBuffer[] dexBuffers) {
+        public ModuleSpec(String packageName, String apkPath, String initList, int packedApiAndFlags, ByteBuffer[] dexBuffers) {
             this.packageName = packageName;
             this.apkPath = apkPath;
-            this.apiVersion = apiVersion;
+            this.apiVersion = packedApiAndFlags & 0xFFFF;
+            this.modFlags = (packedApiAndFlags >>> 16) & 0xFFFF;
             this.dexBuffers = dexBuffers;
             if (initList != null && !initList.isEmpty()) {
                 String[] raw = initList.split("\n");
@@ -88,6 +91,8 @@ public final class Bootstrap {
     private static final List<ApiLayerBridge> ACTIVE_BRIDGES = new ArrayList<>();
     private static final Set<String> DISPATCHED_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static volatile ClassLoader sCoreClassLoader = null;
+    private static volatile String sTargetPackage = "";
+    private static volatile boolean sIsSelfModule = false;
     private static volatile boolean sModulesLoaded = false;
     private static volatile boolean sFirstPackageDispatched = false;
     private static volatile boolean sSystemServerHooked = false;
@@ -105,9 +110,14 @@ public final class Bootstrap {
                            String packageName,
                            String processName) {
         sCoreClassLoader = coreClassLoader;
+        sTargetPackage = packageName != null ? packageName : "";
+        sIsSelfModule = (apiFlags & FLAG_IS_SELF_MODULE) != 0;
         IpcBridge.setProcessName(processName);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 
+        if (sIsSelfModule) {
+            SelfXposedService.installContextModeHook();
+        }
         if (isSystemServer) {
             installSystemServerEntryHook();
         } else {
@@ -159,8 +169,25 @@ public final class Bootstrap {
             }
         }
 
+        // Mount shared Legacy API 82 base layer (de.robv.android.xposed.* — zero class collisions
+        // with io.github.libxposed.api.*) so hybrid API 100/101/102 modules (me.feimeng.vip, ShortX,
+        // YukiHookAPI) can ALSO call XposedBridge / XposedHelpers identically to LSPosed v2.2.2!
+        ClassLoader sharedBaseCl = coreClassLoader;
+        if (api82Dex != null) {
+            ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
+            HookBridge.trustClassLoader(cl82);
+            sharedBaseCl = cl82;
+            if ((apiFlags & FLAG_NEED_API_82) != 0 && !api82Modules.isEmpty()) {
+                ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
+                if (bridge != null) {
+                    bridge.loadModules(cl82, isSystemServer, processName, api82Modules);
+                    ACTIVE_BRIDGES.add(bridge);
+                }
+            }
+        }
+
         if ((apiFlags & FLAG_NEED_API_102) != 0 && api102Dex != null && !api102Modules.isEmpty()) {
-            ClassLoader cl102 = new InMemoryDexClassLoader(api102Dex, coreClassLoader);
+            ClassLoader cl102 = new InMemoryDexClassLoader(api102Dex, sharedBaseCl);
             HookBridge.trustClassLoader(cl102);
             ApiLayerBridge bridge = instantiateBridge(cl102, "org.lsposed.ng.api102.ModernModuleLoader");
             if (bridge != null) {
@@ -170,21 +197,11 @@ public final class Bootstrap {
         }
 
         if ((apiFlags & FLAG_NEED_API_100) != 0 && api100Dex != null && !api100Modules.isEmpty()) {
-            ClassLoader cl100 = new InMemoryDexClassLoader(api100Dex, coreClassLoader);
+            ClassLoader cl100 = new InMemoryDexClassLoader(api100Dex, sharedBaseCl);
             HookBridge.trustClassLoader(cl100);
             ApiLayerBridge bridge = instantiateBridge(cl100, "org.lsposed.ng.api100.Api100ModuleLoader");
             if (bridge != null) {
                 bridge.loadModules(cl100, isSystemServer, processName, api100Modules);
-                ACTIVE_BRIDGES.add(bridge);
-            }
-        }
-
-        if ((apiFlags & FLAG_NEED_API_82) != 0 && api82Dex != null && !api82Modules.isEmpty()) {
-            ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
-            HookBridge.trustClassLoader(cl82);
-            ApiLayerBridge bridge = instantiateBridge(cl82, "org.lsposed.ng.api82.LegacyModuleLoader");
-            if (bridge != null) {
-                bridge.loadModules(cl82, isSystemServer, processName, api82Modules);
                 ACTIVE_BRIDGES.add(bridge);
             }
         }
@@ -437,6 +454,11 @@ public final class Bootstrap {
             boolean isFirst = !sFirstPackageDispatched;
             sFirstPackageDispatched = true;
 
+            if (sIsSelfModule && pkg.equals(sTargetPackage)) {
+                SelfXposedService.deliverIfPresent(cl, pkg);
+            }
+
+            if (ACTIVE_BRIDGES.isEmpty()) return;
             IpcBridge.sendLog(4, "LSPosed-NG", "Dispatching package " + pkg + " (first=" + isFirst + ", bridges=" + ACTIVE_BRIDGES.size() + ")");
             for (ApiLayerBridge b : ACTIVE_BRIDGES) {
                 b.onPackageLoaded(pkg, ai, defaultCl, isFirst);

@@ -490,7 +490,9 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
         env->DeleteLocalRef(japk);
         env->DeleteLocalRef(jinit);
 
-        if (apis_buf) apis_buf[i] = static_cast<jint>(mh.api_version);
+        if (apis_buf) {
+            apis_buf[i] = static_cast<jint>((static_cast<uint32_t>(mh.flags) << 16) | mh.api_version);
+        }
 
         jobjectArray dex_arr = env->NewObjectArray(mh.dex_count, bb_cls, nullptr);
         for (uint16_t d = 0; d < mh.dex_count; ++d) {

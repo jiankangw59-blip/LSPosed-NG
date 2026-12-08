@@ -64,6 +64,9 @@ public final class HookBridge {
         private final int index;
         private final Object thisObject;
         private final Object[] args;
+        boolean proceeded = false;
+        Object proceedResult = null;
+        Throwable proceedThrowable = null;
 
         InvocationChain(HookSlot slot, List<HookEntry> entries, int index, Object thisObject, Object[] args) {
             this.slot = slot;
@@ -99,6 +102,19 @@ public final class HookBridge {
 
         public Object proceedWith(Object newThis, Object[] newArgs) throws Throwable {
             Object[] effectiveArgs = newArgs != null ? newArgs : new Object[0];
+            this.proceeded = true;
+            try {
+                Object result = dispatchNext(newThis, effectiveArgs);
+                this.proceedResult = result;
+                this.proceedThrowable = null;
+                return result;
+            } catch (Throwable t) {
+                this.proceedThrowable = t;
+                throw t;
+            }
+        }
+
+        private Object dispatchNext(Object newThis, Object[] effectiveArgs) throws Throwable {
             for (int i = index; i < entries.size(); i++) {
                 HookEntry entry = entries.get(i);
                 if (!entry.active) continue;
@@ -109,8 +125,21 @@ public final class HookBridge {
                     try {
                         return fn.intercept(next);
                     } catch (Throwable t) {
+                        // CRITICAL: In libxposed API 102 ExceptionMode.PROTECTIVE,
+                        // NEVER re-invoke next.proceed() if proceed() ALREADY ran!
+                        if (next.proceeded) {
+                            if (next.proceedThrowable != null && t == next.proceedThrowable) {
+                                throw t;
+                            }
+                            IpcBridge.sendLog(5, "LSPosed-NG",
+                                    "Protective hook caught post-proceed exception in " + entry.id + ": " + t);
+                            if (next.proceedThrowable != null) {
+                                throw next.proceedThrowable;
+                            }
+                            return next.proceedResult;
+                        }
                         IpcBridge.sendLog(5, "LSPosed-NG",
-                                "Protective hook caught exception in " + entry.id + ": " + t);
+                                "Protective hook caught pre-proceed exception in " + entry.id + ": " + t);
                         return next.proceed();
                     }
                 }

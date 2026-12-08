@@ -44,8 +44,8 @@ public final class Api100XposedImpl implements XposedInterface {
         this.appInfo = ai;
     }
 
-    @Override public String getFrameworkName() { return "LSPosed-NG"; }
-    @Override public String getFrameworkVersion() { return "3.0.0-ng"; }
+    @Override public String getFrameworkName() { return "LSPosed"; }
+    @Override public String getFrameworkVersion() { return "2.2.2-ng"; }
     @Override public long getFrameworkVersionCode() { return 8000L; }
     @Override public long getFrameworkProperties() { return PROP_CAP_SYSTEM | PROP_CAP_REMOTE | PROP_RT_API_PROTECTION; }
 
@@ -220,15 +220,13 @@ public final class Api100XposedImpl implements XposedInterface {
 
     @Override
     public void log(String message) {
-        Log.i(modulePackage, message != null ? message : "");
-        IpcBridge.sendLog(4, modulePackage, message != null ? message : "");
+        IpcBridge.sendLog(4, "LSPosed-Bridge", "[" + modulePackage + "] " + (message != null ? message : ""));
     }
 
     @Override
     public void log(String message, Throwable throwable) {
-        String full = (message != null ? message : "") + "\n" + Log.getStackTraceString(throwable);
-        Log.e(modulePackage, full);
-        IpcBridge.sendLog(6, modulePackage, full);
+        String full = "[" + modulePackage + "] " + (message != null ? message : "") + "\n" + Log.getStackTraceString(throwable);
+        IpcBridge.sendLog(6, "LSPosed-Bridge", full);
     }
 
     @Override public ApplicationInfo getApplicationInfo() { return appInfo; }
