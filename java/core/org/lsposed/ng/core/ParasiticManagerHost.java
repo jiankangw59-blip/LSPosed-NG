@@ -41,6 +41,7 @@ public final class ParasiticManagerHost {
     private static volatile boolean sBootReady = false;
     private static volatile Context sSystemContext = null;
     private static volatile LspManagerService sManagerService = null;
+    private static volatile long sLastLaunchMs = 0L;
 
     public static void install(ClassLoader sysCl) {
         if (sInstalled) return;
@@ -172,6 +173,9 @@ public final class ParasiticManagerHost {
     }
 
     public static void launchParasiticManager() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastLaunchMs < 800L) return;
+        sLastLaunchMs = now;
         long ident = Binder.clearCallingIdentity();
         try {
             Intent intent = new Intent(Intent.ACTION_MAIN);

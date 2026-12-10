@@ -189,12 +189,33 @@ public final class ParasiticClientHooker {
             } catch (Throwable ignored) {
             }
             if (existingApp != null) {
-                try {
-                    AssetManager am = existingApp.getAssets();
-                    Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
-                    addAssetPath.setAccessible(true);
-                    addAssetPath.invoke(am, sManagerApkPath);
-                } catch (Throwable ignored) {
+                // Inject manager.apk into existing AssetManager(s) WITHOUT ever nulling mResources
+                // (Android 15/16 ClientTransactionListenerController reads mResources directly!).
+                addAssetPathSafe(existingApp.getAssets(), sManagerApkPath);
+                Context baseCtx = existingApp.getBaseContext();
+                if (baseCtx != null) {
+                    if (baseCtx.getResources() != null) {
+                        addAssetPathSafe(baseCtx.getResources().getAssets(), sManagerApkPath);
+                    }
+                    // Also refresh LoadedApk resources cleanly and install non-null Resources into baseCtx
+                    if (loadedApk != null) {
+                        try {
+                            android.content.res.Resources freshRes = null;
+                            try {
+                                freshRes = (android.content.res.Resources)
+                                        loadedApk.getClass().getDeclaredMethod("getResources").invoke(loadedApk);
+                            } catch (NoSuchMethodException e) {
+                                freshRes = (android.content.res.Resources)
+                                        loadedApk.getClass().getDeclaredMethod("getResources", activityThread.getClass())
+                                                .invoke(loadedApk, activityThread);
+                            }
+                            if (freshRes != null) {
+                                addAssetPathSafe(freshRes.getAssets(), sManagerApkPath);
+                                setFieldSafe(baseCtx.getClass(), baseCtx, "mResources", freshRes);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
 
                 // Instantiate & initialize org.lsposed.manager.App
@@ -202,10 +223,7 @@ public final class ParasiticClientHooker {
                 Application mgrApp = (Application) appCls.getDeclaredConstructor().newInstance();
                 Method attach = Application.class.getDeclaredMethod("attach", Context.class);
                 attach.setAccessible(true);
-                Context baseCtx = existingApp.getBaseContext();
                 if (baseCtx != null) {
-                    // Refresh baseCtx's mResources to pick up manager.apk resources
-                    setFieldSafe(baseCtx.getClass(), baseCtx, "mResources", null);
                     attach.invoke(mgrApp, baseCtx);
                 }
                 if (loadedApk != null) {
@@ -222,6 +240,16 @@ public final class ParasiticClientHooker {
             IpcBridge.sendLog(6, "LSPosed-NG",
                     "ensureManagerInjected failed:\n" + Log.getStackTraceString(t));
             return false;
+        }
+    }
+
+    private static void addAssetPathSafe(AssetManager am, String path) {
+        if (am == null || path == null) return;
+        try {
+            Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+            addAssetPath.setAccessible(true);
+            addAssetPath.invoke(am, path);
+        } catch (Throwable ignored) {
         }
     }
 

@@ -63,8 +63,7 @@ size_t g_native_callback_count = 0;
 pthread_mutex_t g_native_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
 bool g_dlopen_hooked = false;
 
-void *(*g_orig_dlopen)(const char *filename, int flag) = nullptr;
-void *(*g_orig_android_dlopen_ext)(const char *filename, int flag, const android_dlextinfo *extinfo) = nullptr;
+void *(*g_orig_do_dlopen)(const char *name, int flags, const android_dlextinfo *extinfo, const void *caller_addr) = nullptr;
 
 void notify_native_module_loaded(const char *name, void *handle) {
     if (!name || !handle) return;
@@ -84,18 +83,13 @@ void notify_native_module_loaded(const char *name, void *handle) {
     }
 }
 
-void *hooked_dlopen(const char *filename, int flag) {
-    void *handle = g_orig_dlopen ? g_orig_dlopen(filename, flag) : nullptr;
-    if (handle && filename) {
-        notify_native_module_loaded(filename, handle);
-    }
-    return handle;
-}
-
-void *hooked_android_dlopen_ext(const char *filename, int flag, const android_dlextinfo *extinfo) {
-    void *handle = g_orig_android_dlopen_ext ? g_orig_android_dlopen_ext(filename, flag, extinfo) : nullptr;
-    if (handle && filename) {
-        notify_native_module_loaded(filename, handle);
+// Hook Bionic linker's internal `do_dlopen` (preserving explicit `caller_addr`!)
+// NEVER hook public `dlopen`/`android_dlopen_ext`, because Bionic uses `__builtin_return_address(0)`
+// in those wrappers to resolve linker namespaces (e.g. Qualcomm `sphal` gralloc/mapper)!
+void *hooked_do_dlopen(const char *name, int flags, const android_dlextinfo *extinfo, const void *caller_addr) {
+    void *handle = g_orig_do_dlopen ? g_orig_do_dlopen(name, flags, extinfo, caller_addr) : nullptr;
+    if (handle && name) {
+        notify_native_module_loaded(name, handle);
     }
     return handle;
 }
@@ -103,15 +97,21 @@ void *hooked_android_dlopen_ext(const char *filename, int flag, const android_dl
 void ensure_dlopen_hooked() {
     if (g_dlopen_hooked) return;
     g_dlopen_hooked = true;
-    void *sym_dlopen = dlsym(RTLD_DEFAULT, "dlopen");
-    if (sym_dlopen) {
-        DobbyHook(sym_dlopen, reinterpret_cast<void *>(hooked_dlopen),
-                  reinterpret_cast<void **>(&g_orig_dlopen));
+    lspn::ElfResolver linker_resolver;
+    if (!linker_resolver.init("/linker64") && !linker_resolver.init("/linker")) {
+        LOGW("native_init: failed to init ELF resolver for linker");
+        return;
     }
-    void *sym_ext = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
-    if (sym_ext) {
-        DobbyHook(sym_ext, reinterpret_cast<void *>(hooked_android_dlopen_ext),
-                  reinterpret_cast<void **>(&g_orig_android_dlopen_ext));
+    void *sym = linker_resolver.find_symbol("__dl__Z9do_dlopenPKciPK17android_dlextinfoPKv");
+    if (!sym) {
+        sym = linker_resolver.find_symbol_prefix("__dl__Z9do_dlopen");
+    }
+    if (sym) {
+        DobbyHook(sym, reinterpret_cast<void *>(hooked_do_dlopen),
+                  reinterpret_cast<void **>(&g_orig_do_dlopen));
+        LOGI("native_init: hooked linker do_dlopen=%p", sym);
+    } else {
+        LOGW("native_init: do_dlopen symbol not found in linker");
     }
 }
 
