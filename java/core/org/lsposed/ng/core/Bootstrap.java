@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Minimal core bootstrapper (`framework-core.dex`).
@@ -248,18 +249,40 @@ public final class Bootstrap {
         }
     }
 
+    // Pinned 4 KiB read-only page-cache mappings of loaded module base.apk files so
+    // `/proc/self/maps` always exposes the real `/data/app/.../<mod>/base.apk` path
+    // even when ART only mmaps precompiled `oat/arm64/base.vdex` (required by native
+    // anti-tamper modules like `me.feimeng.vip`'s `libfreemoe-sec.so`), with zero dirty RAM
+    // and zero LSPosed/Xposed string footprint!
+    private static final CopyOnWriteArrayList<java.nio.MappedByteBuffer> PINNED_APK_MAPS =
+            new CopyOnWriteArrayList<>();
+
+    private static void pinApkInMaps(File apkFile) {
+        if (apkFile == null || !apkFile.isFile()) return;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(apkFile, "r");
+             java.nio.channels.FileChannel ch = raf.getChannel()) {
+            long mapLen = Math.min(ch.size(), 4096L);
+            if (mapLen > 0) {
+                PINNED_APK_MAPS.add(ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, mapLen));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * Creates a module ClassLoader matching official LSPosed's `LspModuleClassLoader`:
      *   1. Prefers `PathClassLoader(apkPath, libPath, parent)` whenever `apkPath` is readable,
      *      preserving real `base.apk` path (required by native anti-tamper libs like `libfreemoe-sec.so`
      *      and `libastraflow_verify.so`) AND full `ClassLoader.getResource()` / `getResourceAsStream()` support!
-     *   2. Falls back to `InMemoryDexClassLoader` only if `apkPath` is unreadable.
+     *   2. Pins a 4 KiB read-only mapping of `base.apk` so `/proc/self/maps` always reflects it.
+     *   3. Falls back to `InMemoryDexClassLoader` only if `apkPath` is unreadable.
      */
     public static ClassLoader createModuleClassLoader(ByteBuffer[] dexBuffers, String apkPath, ClassLoader parent) {
         String libPath = buildNativeLibraryPath(apkPath);
         if (apkPath != null && !apkPath.isEmpty()) {
             File apkFile = new File(apkPath);
             if (apkFile.isFile() && apkFile.canRead()) {
+                pinApkInMaps(apkFile);
                 try {
                     ClassLoader pcl = new PathClassLoader(apkPath, libPath, parent);
                     HookBridge.trustClassLoader(pcl);
@@ -319,6 +342,8 @@ public final class Bootstrap {
         ai.dataDir = "/data/user/0/" + modulePackage;
         ai.deviceProtectedDataDir = "/data/user_de/0/" + modulePackage;
         ai.enabled = true;
+        ai.flags = ApplicationInfo.FLAG_HAS_CODE;
+        ai.targetSdkVersion = 34;
         if (apkPath != null) {
             int idx = apkPath.lastIndexOf('/');
             if (idx > 0) {

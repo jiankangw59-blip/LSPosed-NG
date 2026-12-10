@@ -400,7 +400,24 @@ public final class BridgeHub {
                                 + "\",\"user_id\":" + userId
                                 + ",\"group\":\"" + IpcBridge.escape(g) + "\"}";
                         String raw = IpcBridge.daemonRpc(IpcBridge.OP_REMOTE_PREFS_GET, req);
-                        HashMap<String, Object> map = new HashMap<>(RemotePreferences.parseRawToMap(raw));
+                        Map<String, Object> parsed = RemotePreferences.parseRawToMap(raw);
+                        HashMap<String, Object> map = new HashMap<>(parsed.size());
+                        for (Map.Entry<String, Object> e : parsed.entrySet()) {
+                            Object v = e.getValue();
+                            if (v instanceof java.io.Serializable) {
+                                map.put(e.getKey(), v);
+                            } else if (v instanceof JSONArray) {
+                                JSONArray ja = (JSONArray) v;
+                                java.util.HashSet<String> set = new java.util.HashSet<>(ja.length());
+                                for (int i = 0; i < ja.length(); i++) {
+                                    Object item = ja.opt(i);
+                                    if (item != null) set.add(String.valueOf(item));
+                                }
+                                map.put(e.getKey(), set);
+                            } else if (v != null) {
+                                map.put(e.getKey(), String.valueOf(v));
+                            }
+                        }
                         Bundle b = new Bundle();
                         b.putSerializable("map", map);
                         reply.writeNoException();
@@ -413,13 +430,15 @@ public final class BridgeHub {
                         String group = data.readString();
                         Bundle diff = data.readInt() != 0 ? Bundle.CREATOR.createFromParcel(data) : null;
                         if (group != null && diff != null) {
+                            diff.setClassLoader(getClass().getClassLoader());
                             JSONObject req = new JSONObject();
                             req.put("module_pkg", modulePkg);
                             req.put("user_id", userId);
                             req.put("group", group);
                             req.put("clear", diff.getBoolean("clear", false));
                             JSONArray delArr = new JSONArray();
-                            Object delObj = diff.get("delete");
+                            Object delObj = diff.containsKey("delete") ? diff.getSerializable("delete") : null;
+                            if (delObj == null) delObj = diff.get("delete");
                             if (delObj instanceof Iterable<?>) {
                                 for (Object k : (Iterable<?>) delObj) if (k != null) delArr.put(String.valueOf(k));
                             } else if (delObj instanceof String[]) {
@@ -428,7 +447,8 @@ public final class BridgeHub {
                             req.put("delete", delArr);
 
                             JSONObject putB64 = new JSONObject();
-                            Object putObj = diff.get("put");
+                            Object putObj = diff.containsKey("put") ? diff.getSerializable("put") : null;
+                            if (putObj == null) putObj = diff.get("put");
                             if (putObj instanceof Map<?, ?>) {
                                 for (Map.Entry<?, ?> e : ((Map<?, ?>) putObj).entrySet()) {
                                     if (e.getKey() == null) continue;

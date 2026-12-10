@@ -208,8 +208,10 @@ public final class LspManagerService extends Binder {
     }
 
     /**
-     * Writes an arbitrary list of Parcelables in exact `Lee2` (`ParcelableListSlice`) wire format
-     * with automatic 64 KiB IPC chunking + retriever Binder!
+     * Writes an arbitrary list of Parcelables in exact official `Lee2` (`ParcelableListSlice`)
+     * wire format with automatic 64 KiB IPC chunking + stateful retriever Binder:
+     *   [1 (non-null for Lvk0.O)] [N (total)] [chunkCount] [item_0 ... item_{k-1}] [optional retriever IBinder]
+     * Where retriever.onTransact(1, data, reply, flags) writes the next [chunkCount] [items...] chunk.
      */
     private static void writeParcelableListSlice(Parcel dest, List<ParcelableWriter> items) {
         dest.writeInt(1); // non-null Parcelable marker (for Lvk0.O)
@@ -217,34 +219,38 @@ public final class LspManagerService extends Binder {
         dest.writeInt(N);
         if (N == 0) return;
 
-        int i = 0;
-        while (i < N && dest.dataSize() < MAX_SLICE_IPC_BYTES) {
-            dest.writeInt(1);
-            items.get(i).write(dest);
-            i++;
-        }
-        if (i < N) {
-            dest.writeInt(0);
-            final int startIdx = i;
+        final int[] cursor = new int[]{0};
+        writeSliceChunk(dest, items, cursor);
+        if (cursor[0] < N) {
             Binder retriever = new Binder() {
                 @Override
                 protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
                     if (code != FIRST_CALL_TRANSACTION) {
                         return super.onTransact(code, data, reply, flags);
                     }
-                    int idx = data.readInt();
-                    while (idx < N && reply.dataSize() < MAX_SLICE_IPC_BYTES) {
-                        reply.writeInt(1);
-                        items.get(idx).write(reply);
-                        idx++;
-                    }
-                    if (idx < N) {
-                        reply.writeInt(0);
-                    }
+                    writeSliceChunk(reply, items, cursor);
                     return true;
                 }
             };
             dest.writeStrongBinder(retriever);
+        }
+    }
+
+    private static void writeSliceChunk(Parcel dest, List<ParcelableWriter> items, int[] cursor) {
+        synchronized (cursor) {
+            int countPos = dest.dataPosition();
+            dest.writeInt(0); // placeholder for chunkCount
+            int written = 0;
+            final int N = items.size();
+            while (cursor[0] < N && (written == 0 || dest.dataSize() < MAX_SLICE_IPC_BYTES)) {
+                items.get(cursor[0]).write(dest);
+                cursor[0]++;
+                written++;
+            }
+            int endPos = dest.dataPosition();
+            dest.setDataPosition(countPos);
+            dest.writeInt(written);
+            dest.setDataPosition(endPos);
         }
     }
 
@@ -257,6 +263,15 @@ public final class LspManagerService extends Binder {
      * (class name string `"org.lsposed.lspd.models.ModuleInfo"` + exact 11 fields matching `manager.apk`).
      */
     private void writeModuleInfoParcelable(Parcel dest, JSONObject m, int requestedUserId) {
+        dest.writeString(MODULE_INFO_CLASS);
+        writeModuleInfoBody(dest, m, requestedUserId);
+    }
+
+    /**
+     * Writes the raw 11 fields of `org.lsposed.lspd.models.ModuleInfo` (used directly by
+     * `CREATOR.createFromParcel` in `getModule` tx55, and after the class name in `ParcelableListSlice` tx54).
+     */
+    private void writeModuleInfoBody(Parcel dest, JSONObject m, int requestedUserId) {
         String pkg = m.optString("package_name", "");
         String desc = m.optString("description", "");
         int minApi = m.optInt("min_api_version", 82);
@@ -294,8 +309,6 @@ public final class LspManagerService extends Binder {
             }
         }
 
-        // Exact Parcel.writeParcelable(ModuleInfo, 0) layout:
-        dest.writeString(MODULE_INFO_CLASS);
         dest.writeString(pkg);
         dest.writeString(desc);
         dest.writeInt(uid);
@@ -911,7 +924,7 @@ public final class LspManagerService extends Binder {
                     reply.writeNoException();
                     if (found != null) {
                         reply.writeInt(1);
-                        writeModuleInfoParcelable(reply, found, userId);
+                        writeModuleInfoBody(reply, found, userId);
                     } else {
                         reply.writeInt(0);
                     }

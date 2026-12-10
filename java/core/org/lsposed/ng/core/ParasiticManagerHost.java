@@ -34,7 +34,8 @@ public final class ParasiticManagerHost {
     public static final String PARASITIC_HOST_ACTIVITY = "com.android.shell.BugreportWarningActivity";
     public static final String STAGED_MANAGER_APK = "/data/misc/lspd_ng/manager.apk";
 
-    private static final String CHANNEL_ID = "lsposed_status";
+    private static final String CHANNEL_ID = "lsposed_ng_status";
+    private static final String LEGACY_CHANNEL_ID = "lsposed_status";
     private static final int NOTIFICATION_ID = 5776733;
 
     private static volatile boolean sInstalled = false;
@@ -142,10 +143,15 @@ public final class ParasiticManagerHost {
                 return;
             }
             if (Build.VERSION.SDK_INT >= 26) {
+                try {
+                    nm.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+                } catch (Throwable ignored) {
+                }
                 NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID, "LSPosed", NotificationManager.IMPORTANCE_MIN);
+                        CHANNEL_ID, "LSPosed", NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false);
                 ch.setSound(null, null);
+                ch.enableVibration(false);
                 nm.createNotificationChannel(ch);
             }
             Intent openIntent = new Intent(ACTION_OPEN_MANAGER);
