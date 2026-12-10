@@ -38,9 +38,6 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, api100ClassLoader);
-                if (!spec.nativeLibs.isEmpty()) {
-                    Bootstrap.loadNativeInitForClassLoader(modCl, spec.apkPath, spec.nativeLibs);
-                }
                 impl = new Api100XposedImpl(spec.packageName, spec.apkPath);
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG",
@@ -48,9 +45,14 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
                                 + android.util.Log.getStackTraceString(t));
                 continue;
             }
+            boolean nativeInitDone = spec.nativeLibs.isEmpty();
             for (String clsName : spec.initClasses) {
                 try {
                     Class<?> entryCls = modCl.loadClass(clsName);
+                    if (!nativeInitDone) {
+                        nativeInitDone = true;
+                        Bootstrap.loadNativeInitForClassLoader(modCl, entryCls, spec.apkPath, spec.nativeLibs);
+                    }
                     if (!XposedModule.class.isAssignableFrom(entryCls)) {
                         continue;
                     }

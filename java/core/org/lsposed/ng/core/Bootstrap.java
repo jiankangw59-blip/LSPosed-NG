@@ -169,12 +169,11 @@ public final class Bootstrap {
                     modApis[i],
                     modDexBuffers != null && i < modDexBuffers.length ? modDexBuffers[i] : null);
 
-            // Pure native_init.list module (no java_init.list): still load inside a module ClassLoader
+            // Pure native_init.list module (no java_init.list): load directly via native dlopen
             if (spec.initClasses.length == 0) {
                 if (!spec.nativeLibs.isEmpty()) {
                     try {
-                        ClassLoader nativeCl = createModuleClassLoader(spec.dexBuffers, spec.apkPath, coreClassLoader);
-                        loadNativeInitForClassLoader(nativeCl, spec.apkPath, spec.nativeLibs);
+                        HookBridge.nativeLoadNativeInit(spec.apkPath, spec.nativeLibs);
                     } catch (Throwable t) {
                         IpcBridge.sendLog(5, "LSPosed-NG",
                                 "pure native_init load failed for " + spec.packageName + ": " + t);
@@ -372,18 +371,27 @@ public final class Bootstrap {
 
     /**
      * Load `META-INF/xposed/native_init.list` libraries THROUGH the module's OWN `ClassLoader`
-     * (`Runtime.loadLibrary0` / `nativeLoad`) so `native_init` and Java `System.loadLibrary()`
-     * share the EXACT single `soinfo` instance inside the module's Android linker namespace
-     * (1:1 parity with official LSPosed — prevents duplicate `.so` mappings & split native state!).
+     * (`Runtime.loadLibrary0(modCl, callerClass, shortName)`) so `native_init` and Java
+     * `System.loadLibrary()` share the EXACT single `soinfo` instance inside the module's
+     * Android linker namespace (1:1 parity with official LSPosed — prevents duplicate `.so`
+     * mappings & split native state!).
+     *
+     * CRITICAL ART INVARIANT: `callerClass` MUST be a non-null class already defined by `modCl`
+     * so ART has initialized `modCl`'s `ClassTable` & `class_loader_allocator` before
+     * `JavaVMExt::LoadNativeLibrary` runs!
      */
-    public static void loadNativeInitForClassLoader(ClassLoader modCl, String apkPath, String nativeLibs) {
+    public static void loadNativeInitForClassLoader(ClassLoader modCl,
+                                                    Class<?> callerClass,
+                                                    String apkPath,
+                                                    String nativeLibs) {
         if (nativeLibs == null || nativeLibs.isEmpty()) return;
         String[] lines = nativeLibs.split("[\r\n]+");
+        boolean canUseRuntimeLoad = (modCl != null && callerClass != null && callerClass.getClassLoader() == modCl);
         for (String raw : lines) {
             String libName = raw.trim();
             if (libName.isEmpty() || libName.startsWith("#")) continue;
             boolean loadedViaCl = false;
-            if (modCl != null) {
+            if (canUseRuntimeLoad) {
                 String shortName = libName;
                 if (shortName.startsWith("lib") && shortName.endsWith(".so") && shortName.length() > 6) {
                     shortName = shortName.substring(3, shortName.length() - 3);
@@ -398,7 +406,7 @@ public final class Bootstrap {
                         Method loadLib0 = Runtime.class.getDeclaredMethod(
                                 "loadLibrary0", ClassLoader.class, Class.class, String.class);
                         loadLib0.setAccessible(true);
-                        loadLib0.invoke(Runtime.getRuntime(), modCl, null, shortName);
+                        loadLib0.invoke(Runtime.getRuntime(), modCl, callerClass, shortName);
                         invoked = true;
                     } catch (NoSuchMethodException ignored) {
                         try {
@@ -410,7 +418,7 @@ public final class Bootstrap {
                         } catch (NoSuchMethodException ignored2) {
                         }
                     }
-                    // Fallback: Runtime.nativeLoad(fullPath, modCl[, null])
+                    // Fallback: Runtime.nativeLoad(fullPath, modCl, callerClass)
                     if (!invoked && modCl instanceof dalvik.system.BaseDexClassLoader) {
                         String fullPath = ((dalvik.system.BaseDexClassLoader) modCl).findLibrary(shortName);
                         if (fullPath != null && !fullPath.isEmpty()) {
@@ -418,7 +426,7 @@ public final class Bootstrap {
                                 Method nativeLoad = Runtime.class.getDeclaredMethod(
                                         "nativeLoad", String.class, ClassLoader.class, Class.class);
                                 nativeLoad.setAccessible(true);
-                                nativeLoad.invoke(null, fullPath, modCl, null);
+                                nativeLoad.invoke(null, fullPath, modCl, callerClass);
                                 invoked = true;
                             } catch (NoSuchMethodException ignored) {
                                 Method nativeLoad = Runtime.class.getDeclaredMethod(

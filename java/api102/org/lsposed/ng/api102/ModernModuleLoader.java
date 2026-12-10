@@ -37,9 +37,6 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, frameworkClassLoader);
-                if (!spec.nativeLibs.isEmpty()) {
-                    Bootstrap.loadNativeInitForClassLoader(modCl, spec.apkPath, spec.nativeLibs);
-                }
                 impl = new ModernXposedImpl(spec.packageName, spec.apkPath, (spec.modFlags & (1 << 2)) != 0);
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG",
@@ -47,9 +44,14 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
                                 + android.util.Log.getStackTraceString(t));
                 continue;
             }
+            boolean nativeInitDone = spec.nativeLibs.isEmpty();
             for (String clsName : spec.initClasses) {
                 try {
                     Class<?> entryCls = modCl.loadClass(clsName);
+                    if (!nativeInitDone) {
+                        nativeInitDone = true;
+                        Bootstrap.loadNativeInitForClassLoader(modCl, entryCls, spec.apkPath, spec.nativeLibs);
+                    }
                     if (!XposedModule.class.isAssignableFrom(entryCls)) {
                         continue;
                     }
