@@ -369,7 +369,7 @@ mod unix_impl {
                         let module_pkg = v["module_pkg"].as_str().unwrap_or("");
                         let name = v["name"].as_str().unwrap_or("");
                         let ok = state.delete_remote_file(module_pkg, name);
-                        let body = if ok { b"{\"ok\":true}" } else { b"{\"ok\":false}" };
+                        let body: &[u8] = if ok { b"{\"ok\":true}" } else { b"{\"ok\":false}" };
                         let _ = send_frame(fd, OpCode::CtlResponse, body, &[]);
                     }
                 }
