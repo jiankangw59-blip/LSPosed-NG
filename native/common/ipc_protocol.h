@@ -91,6 +91,8 @@ typedef struct LspnZygiskCheckReplyHeader {
     uint8_t  inject;
     uint8_t  api_flags;
     uint16_t module_count;
+    uint32_t bridge_tx_code;
+    uint32_t bridge_token_seed;
     uint32_t core_dex_len;
     uint32_t api82_dex_len;
     uint32_t api100_dex_len;

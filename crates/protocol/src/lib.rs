@@ -278,6 +278,8 @@ pub struct ZygiskCheckReply {
     /// `false` => immediately unload via `DLCLOSE_MODULE_LIBRARY` (zero residue).
     pub inject: bool,
     pub api_flags: u8,
+    pub bridge_tx_code: u32,
+    pub bridge_token_seed: u32,
     pub core_dex: Vec<u8>,
     pub api82_dex: Vec<u8>,
     pub api100_dex: Vec<u8>,
@@ -290,6 +292,8 @@ impl ZygiskCheckReply {
         Self {
             inject: false,
             api_flags: 0,
+            bridge_tx_code: 0,
+            bridge_token_seed: 0,
             core_dex: Vec::new(),
             api82_dex: Vec::new(),
             api100_dex: Vec::new(),
@@ -300,7 +304,7 @@ impl ZygiskCheckReply {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            24 + self.core_dex.len()
+            32 + self.core_dex.len()
                 + self.api82_dex.len()
                 + self.api100_dex.len()
                 + self.api102_dex.len()
@@ -309,6 +313,8 @@ impl ZygiskCheckReply {
         out.push(u8::from(self.inject));
         out.push(self.api_flags);
         out.extend_from_slice(&(self.modules.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.bridge_tx_code.to_le_bytes());
+        out.extend_from_slice(&self.bridge_token_seed.to_le_bytes());
         out.extend_from_slice(&(self.core_dex.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.api82_dex.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.api100_dex.len() as u32).to_le_bytes());
@@ -352,7 +358,7 @@ impl ZygiskCheckReply {
     }
 
     pub fn decode(buf: &[u8]) -> io::Result<Self> {
-        if buf.len() < 20 {
+        if buf.len() < 28 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "zygisk reply header truncated",
@@ -361,11 +367,13 @@ impl ZygiskCheckReply {
         let inject = buf[0] != 0;
         let api_flags = buf[1];
         let mod_count = u16::from_le_bytes([buf[2], buf[3]]) as usize;
-        let core_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-        let api82_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-        let api100_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
-        let api102_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
-        let mut pos = 20usize;
+        let bridge_tx_code = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let bridge_token_seed = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let core_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+        let api82_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+        let api100_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+        let api102_len = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]) as usize;
+        let mut pos = 28usize;
 
         let take_blob = |buf: &[u8], pos: &mut usize, len: usize| -> io::Result<Vec<u8>> {
             if buf.len() < *pos + len {
@@ -453,6 +461,8 @@ impl ZygiskCheckReply {
         Ok(Self {
             inject,
             api_flags,
+            bridge_tx_code,
+            bridge_token_seed,
             core_dex,
             api82_dex,
             api100_dex,
@@ -720,6 +730,8 @@ mod tests {
         let rep = ZygiskCheckReply {
             inject: true,
             api_flags: api_flags::NEED_API_102 | api_flags::HOOK_DEBUG,
+            bridge_tx_code: 0x3A17_9C45,
+            bridge_token_seed: 0x7E4B_219D,
             core_dex: b"dex\n035\0core".to_vec(),
             api82_dex: Vec::new(),
             api100_dex: Vec::new(),

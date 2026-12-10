@@ -167,7 +167,7 @@ void load_single_native_module(const char *apk_path, const char *lib_name) {
     }
 
     static const NativeAPIEntries entries = {
-        .version = 1,
+        .version = 2,
         .hook_func = native_api_hook_func,
         .unhook_func = native_api_unhook_func,
     };
@@ -693,11 +693,46 @@ jboolean JNICALL native_has_daemon_channel(JNIEnv *, jclass) {
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+void generate_random_hooker_class_name(char *out, size_t cap) {
+    static const char *kOnsets[] = {
+        "B", "C", "D", "F", "G", "H", "J", "K", "M", "N", "P", "R", "S", "T", "V", "W",
+        "Br", "Cr", "Dr", "Fr", "Gr", "Pr", "Tr", "St", "Sh", "Ch", "Th", "Pl", "Cl", "Fl", "Sl", "Gl"
+    };
+    static const char *kVowels[] = {
+        "a", "e", "i", "o", "u", "ai", "ea", "ou", "ie", "oa", "au", "ei", "oo", "ee", "io", "ui"
+    };
+    static const char *kCodas[] = {
+        "n", "r", "l", "d", "t", "s", "m", "k", "nd", "nt", "st", "ld", "rk", "rn", "lm", "rt"
+    };
+    uint8_t rnd[12] = {};
+    FILE *ur = fopen("/dev/urandom", "rb");
+    if (ur) {
+        (void)fread(rnd, 1, sizeof(rnd), ur);
+        fclose(ur);
+    } else {
+        uint64_t seed = static_cast<uint64_t>(getpid()) * 2654435761ULL ^
+                        reinterpret_cast<uintptr_t>(out);
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            rnd[i] = static_cast<uint8_t>(seed >> 56);
+        }
+    }
+    snprintf(out, cap, "android.app.%s%s%s%s%s%s%s%s%s",
+             kOnsets[rnd[0] % 32], kVowels[rnd[1] % 16], kCodas[rnd[2] % 16],
+             kOnsets[rnd[3] % 32], kVowels[rnd[4] % 16], kCodas[rnd[5] % 16],
+             kOnsets[rnd[6] % 32], kVowels[rnd[7] % 16], kCodas[rnd[8] % 16]);
+}
+
 bool init_lsplant(JNIEnv *env) {
     if (g_lsplant_ready) return true;
     if (!g_art_resolver.init("/libart.so")) {
         LOGE("failed to initialize ELF resolver for libart.so");
         return false;
+    }
+
+    static char g_generated_class_name[96] = {};
+    if (g_generated_class_name[0] == '\0') {
+        generate_random_hooker_class_name(g_generated_class_name, sizeof(g_generated_class_name));
     }
 
     lsplant::InitInfo info{
@@ -717,9 +752,9 @@ bool init_lsplant(JNIEnv *env) {
         .art_symbol_prefix_resolver = [](std::string_view prefix) -> void * {
             return g_art_resolver.find_symbol_prefix(prefix);
         },
-        .generated_class_name = "LSPHooker_",
+        .generated_class_name = g_generated_class_name,
         .generated_source_name = "",
-        .generated_field_name = "h",
+        .generated_field_name = "a",
         .generated_method_name = "{target}",
         .executable_memory_allocator = nullptr,
         .executable_memory_recycler = nullptr,
@@ -1067,7 +1102,7 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     jmethodID boot_arm = env->GetStaticMethodID(
         boot_cls,
         "arm",
-        "(Ljava/lang/ClassLoader;IZLjava/lang/String;Ljava/lang/String;)V");
+        "(Ljava/lang/ClassLoader;IZLjava/lang/String;Ljava/lang/String;II)V");
     if (!boot_arm) {
         env->ExceptionClear();
         LOGE("Bootstrap.arm signature mismatch");
@@ -1083,7 +1118,9 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         static_cast<jint>(args->api_flags),
         args->is_system_server ? JNI_TRUE : JNI_FALSE,
         jpkg_name,
-        jproc_name);
+        jproc_name,
+        static_cast<jint>(reply.bridge_tx_code),
+        static_cast<jint>(reply.bridge_token_seed));
     env->DeleteLocalRef(jpkg_name);
     env->DeleteLocalRef(jproc_name);
 

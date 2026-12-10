@@ -33,9 +33,18 @@ import org.json.JSONObject;
  *   - Full `org.lsposed.lspd.ILSPManagerService` for the official Parasitic Manager (`manager.apk`)
  */
 public final class BridgeHub {
-    public static final int BRIDGE_TRANSACTION_CODE = 0x5F4C5350; // '_LSP'
-    public static final String BRIDGE_DESCRIPTOR = "org.lsposed.ng.IBridgeHub";
-    public static final String PREFS_LISTENER_DESCRIPTOR = "org.lsposed.ng.IPrefsListener";
+    private static volatile int sBridgeTxCode = 0x3B72A915;
+    private static volatile String sBridgeDescriptor = "android.app.IActivityChannel";
+    public static volatile String PREFS_LISTENER_DESCRIPTOR = "android.app.IActivityChannelCallback";
+
+    public static void configure(int txCode, int tokenSeed) {
+        if (txCode != 0) {
+            sBridgeTxCode = txCode;
+        }
+        String hex = Integer.toHexString(tokenSeed != 0 ? tokenSeed : 0x4D2A91E7);
+        sBridgeDescriptor = "android.app.IActivityChannel_" + hex;
+        PREFS_LISTENER_DESCRIPTOR = "android.app.IActivityChannelCb_" + hex;
+    }
 
     private static final int ACTION_GET_REMOTE_PREFS = 1;
     private static final int ACTION_LIST_REMOTE_FILES = 2;
@@ -87,8 +96,9 @@ public final class BridgeHub {
                     HookBridge.registerHook(m, "lspd-ng:ams-bridge", Integer.MAX_VALUE,
                             HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
                                 Object[] args = chain.getArgsArray();
-                                if (args.length >= 4 && args[0] instanceof Integer
-                                        && ((Integer) args[0]) == BRIDGE_TRANSACTION_CODE) {
+                                int tx = sBridgeTxCode;
+                                if (tx != 0 && args.length >= 4 && args[0] instanceof Integer
+                                        && ((Integer) args[0]) == tx) {
                                     Parcel data = (Parcel) args[1];
                                     Parcel reply = (Parcel) args[2];
                                     if (handleServerTransact(data, reply)) {
@@ -108,7 +118,13 @@ public final class BridgeHub {
 
     private static boolean handleServerTransact(Parcel data, Parcel reply) {
         try {
-            data.enforceInterface(BRIDGE_DESCRIPTOR);
+            data.enforceInterface(sBridgeDescriptor);
+        } catch (SecurityException mismatch) {
+            // Silent pass-through on foreign descriptor (zero timing / exception side-channel)
+            try { data.setDataPosition(0); } catch (Throwable ignored) {}
+            return false;
+        }
+        try {
             int action = data.readInt();
             int callingUid = Binder.getCallingUid();
             int userId = callingUid / 100000;
@@ -560,11 +576,11 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_GET_REMOTE_PREFS);
             data.writeString(modulePkg);
             data.writeString(group);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 return reply.readString();
             }
@@ -582,10 +598,10 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_LIST_REMOTE_FILES);
             data.writeString(modulePkg);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 String[] arr = reply.createStringArray();
                 return arr != null ? arr : new String[0];
@@ -604,11 +620,11 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_OPEN_REMOTE_FILE);
             data.writeString(modulePkg);
             data.writeString(name);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 if (reply.readInt() != 0) {
                     return ParcelFileDescriptor.CREATOR.createFromParcel(reply);
@@ -628,12 +644,12 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_REGISTER_PREFS_LISTENER);
             data.writeString(modulePkg);
             data.writeString(group);
             data.writeStrongBinder(listener);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 return reply.readInt() != 0;
             }
@@ -651,10 +667,10 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_RECORD_HOOK_DEBUG);
             data.writeString(json);
-            ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, IBinder.FLAG_ONEWAY);
+            ams.transact(sBridgeTxCode, data, reply, IBinder.FLAG_ONEWAY);
         } catch (Throwable ignored) {
         } finally {
             data.recycle();
@@ -668,10 +684,10 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_GET_SELF_SERVICE);
             data.writeString(modulePkg);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 return reply.readStrongBinder();
             }
@@ -699,9 +715,9 @@ public final class BridgeHub {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            data.writeInterfaceToken(BRIDGE_DESCRIPTOR);
+            data.writeInterfaceToken(sBridgeDescriptor);
             data.writeInt(ACTION_GET_PARASITIC_INFO);
-            if (ams.transact(BRIDGE_TRANSACTION_CODE, data, reply, 0)) {
+            if (ams.transact(sBridgeTxCode, data, reply, 0)) {
                 reply.readException();
                 String path = reply.readString();
                 IBinder binder = reply.readStrongBinder();

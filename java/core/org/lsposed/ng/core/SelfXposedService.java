@@ -84,29 +84,60 @@ public final class SelfXposedService extends Binder {
     }
 
     /**
-     * Deliver our `IXposedService` Binder to `io.github.libxposed.service.XposedServiceHelper`
-     * inside the module's own process once its ClassLoader is ready.
+     * Deliver our `IXposedService` Binder to the module's own process once its ClassLoader is ready.
+     *
+     * Matches official LSPosed v2.2.2's canonical `libxposed:service` delivery:
+     *   1. Primary: `io.github.libxposed.service.XposedProvider.call("SendBinder", null, { "binder": service })`
+     *      (works on ALL API 101/102 modules, including R8-obfuscated apps like OShin where
+     *      `XposedServiceHelper` is renamed/shrunk, and caches the binder for late `registerListener`!)
+     *   2. Fallback: `io.github.libxposed.service.XposedServiceHelper.onBinderReceived(IBinder)`
+     *      (for legacy API 100 modules without `XposedProvider`).
      */
     public static void deliverIfPresent(ClassLoader appCl, String modulePkg) {
         if (sDelivered || appCl == null || modulePkg == null || modulePkg.isEmpty()) return;
+
+        IBinder service = BridgeHub.clientGetSelfService(modulePkg);
+        boolean viaHub = (service != null);
+        if (service == null) {
+            List<String> scope = RemotePreferences.getPreloadedSelfScope(modulePkg);
+            service = new SelfXposedService(modulePkg, scope);
+        }
+
+        // Path 1: Canonical libxposed:service 101/102 XposedProvider.call("SendBinder", ...)
+        try {
+            Class<?> provCls = appCl.loadClass("io.github.libxposed.service.XposedProvider");
+            java.lang.reflect.Constructor<?> ctor = provCls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            Object prov = ctor.newInstance();
+            Method callMethod = provCls.getMethod("call", String.class, String.class, Bundle.class);
+            Bundle extras = new Bundle();
+            extras.putBinder("binder", service);
+            sDelivered = true;
+            callMethod.invoke(prov, "SendBinder", null, extras);
+            IpcBridge.sendLog(4, "LSPosed-NG",
+                    "Delivered IXposedService via XposedProvider to self-module " + modulePkg + " (viaHub=" + viaHub + ")");
+            return;
+        } catch (ClassNotFoundException ignored) {
+            // Try legacy XposedServiceHelper below
+        } catch (Throwable t) {
+            sDelivered = false;
+            IpcBridge.sendLog(5, "LSPosed-NG",
+                    "XposedProvider delivery fallback for " + modulePkg + ": " + t);
+        }
+
+        // Path 2: Legacy libxposed:service 100 XposedServiceHelper.onBinderReceived(IBinder)
         try {
             Class<?> helperCls = appCl.loadClass("io.github.libxposed.service.XposedServiceHelper");
             Method onBinder = helperCls.getDeclaredMethod("onBinderReceived", IBinder.class);
             onBinder.setAccessible(true);
-
-            IBinder service = BridgeHub.clientGetSelfService(modulePkg);
-            boolean viaHub = (service != null);
-            if (service == null) {
-                List<String> scope = RemotePreferences.getPreloadedSelfScope(modulePkg);
-                service = new SelfXposedService(modulePkg, scope);
-            }
             sDelivered = true;
             onBinder.invoke(null, service);
             IpcBridge.sendLog(4, "LSPosed-NG",
-                    "Delivered IXposedService to self-module " + modulePkg + " (viaHub=" + viaHub + ")");
+                    "Delivered IXposedService via XposedServiceHelper to self-module " + modulePkg + " (viaHub=" + viaHub + ")");
         } catch (ClassNotFoundException ignored) {
             // Legacy API 82 module without libxposed:service — MODE_WORLD_READABLE hook suffices.
         } catch (Throwable t) {
+            sDelivered = false;
             IpcBridge.sendLog(5, "LSPosed-NG",
                     "SelfXposedService delivery skipped for " + modulePkg + ": " + t);
         }

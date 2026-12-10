@@ -89,7 +89,7 @@ public:
         uid_ = 1000;
         is_system_server_ = true;
         strncpy(pkg_name_, "android", sizeof(pkg_name_) - 1);
-        strncpy(proc_name_, "system_server", sizeof(proc_name_) - 1);
+        strncpy(proc_name_, "system", sizeof(proc_name_) - 1);
         query_daemon_via_companion();
     }
 

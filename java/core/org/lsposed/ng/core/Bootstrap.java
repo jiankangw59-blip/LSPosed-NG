@@ -110,11 +110,14 @@ public final class Bootstrap {
                            int apiFlags,
                            boolean isSystemServer,
                            String packageName,
-                           String processName) {
+                           String processName,
+                           int bridgeTxCode,
+                           int bridgeTokenSeed) {
         sCoreClassLoader = coreClassLoader;
         sTargetPackage = packageName != null ? packageName : "";
         sIsSelfModule = (apiFlags & FLAG_IS_SELF_MODULE) != 0;
         sIsParasiticHost = (apiFlags & FLAG_IS_PARASITIC_HOST) != 0;
+        BridgeHub.configure(bridgeTxCode, bridgeTokenSeed);
         IpcBridge.setProcessInfo(processName, isSystemServer);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 

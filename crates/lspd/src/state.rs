@@ -30,7 +30,38 @@ pub struct DaemonState {
     pub shutdown: AtomicBool,
     pub active_injections: AtomicU64,
     pub skipped_non_scoped: AtomicU64,
+    pub bridge_tx_code: u32,
+    pub bridge_token_seed: u32,
     pub inner: Mutex<InnerState>,
+}
+
+fn read_random_u32_pair() -> (u32, u32) {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut buf).is_ok() {
+            let a = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let b = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            return (a, b);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mix = nanos ^ ((std::process::id() as u64) << 17) ^ 0xA5A5_5A5A_3C3C_C3C3;
+    ((mix as u32), ((mix >> 32) as u32))
+}
+
+fn generate_stealth_bridge_channel() -> (u32, u32) {
+    let (r1, r2) = read_random_u32_pair();
+    // Pick a per-boot random Binder transaction code in [0x21000001, 0x5EFFFFFF],
+    // strictly outside standard AOSP Binder codes and legacy probed codes
+    // (0x5F4C5350 '_LSP', 0x5F535549 '_SUI', 0x5F5F5352 '__SR', 1857388951 Pumpcin).
+    let span: u32 = 0x5EFF_FFFF - 0x2100_0001;
+    let tx_code = 0x2100_0001 + (r1 % span);
+    let token_seed = if r2 == 0 { 0x4D2A_91E7 } else { r2 };
+    (tx_code, token_seed)
 }
 
 pub struct InnerState {
@@ -55,6 +86,8 @@ impl DaemonState {
         let mut memfd = MemfdCache::new();
         let fw_dex_bytes = preload_framework_assets(&module_dir, &mut memfd);
 
+        let (bridge_tx_code, bridge_token_seed) = generate_stealth_bridge_channel();
+
         let state = Self {
             started_at: Instant::now(),
             socket_path,
@@ -64,6 +97,8 @@ impl DaemonState {
             shutdown: AtomicBool::new(false),
             active_injections: AtomicU64::new(0),
             skipped_non_scoped: AtomicU64::new(0),
+            bridge_tx_code,
+            bridge_token_seed,
             inner: Mutex::new(InnerState {
                 db,
                 settings,
@@ -379,6 +414,8 @@ impl DaemonState {
             ZygiskCheckReply {
                 inject: true,
                 api_flags: flags,
+                bridge_tx_code: self.bridge_tx_code,
+                bridge_token_seed: self.bridge_token_seed,
                 core_dex,
                 api82_dex,
                 api100_dex,
