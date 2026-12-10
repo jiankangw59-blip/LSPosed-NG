@@ -150,6 +150,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @SuppressWarnings("unchecked")
     private void applyDiffAndNotify(Bundle diff) {
+        diff.setClassLoader(RemotePreferences.class.getClassLoader());
         List<String> changedKeys = new ArrayList<>();
         if (diff.getBoolean("clear", false)) {
             changedKeys.addAll(values.keySet());

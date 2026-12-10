@@ -169,17 +169,19 @@ public final class Bootstrap {
                     modApis[i],
                     modDexBuffers != null && i < modDexBuffers.length ? modDexBuffers[i] : null);
 
-            // Load libxposed `META-INF/xposed/native_init.list` libraries (e.g. libaf_amap_transit.so)
-            if (!spec.nativeLibs.isEmpty()) {
-                try {
-                    HookBridge.nativeLoadNativeInit(spec.apkPath, spec.nativeLibs);
-                } catch (Throwable t) {
-                    IpcBridge.sendLog(5, "LSPosed-NG",
-                            "nativeLoadNativeInit failed for " + spec.packageName + ": " + t);
+            // Pure native_init.list module (no java_init.list): still load inside a module ClassLoader
+            if (spec.initClasses.length == 0) {
+                if (!spec.nativeLibs.isEmpty()) {
+                    try {
+                        ClassLoader nativeCl = createModuleClassLoader(spec.dexBuffers, spec.apkPath, coreClassLoader);
+                        loadNativeInitForClassLoader(nativeCl, spec.apkPath, spec.nativeLibs);
+                    } catch (Throwable t) {
+                        IpcBridge.sendLog(5, "LSPosed-NG",
+                                "pure native_init load failed for " + spec.packageName + ": " + t);
+                    }
                 }
+                continue;
             }
-
-            if (spec.initClasses.length == 0) continue;
             if (spec.apiVersion >= 101) {
                 api102Modules.add(spec);
             } else if (spec.apiVersion == 100) {
@@ -366,6 +368,82 @@ public final class Bootstrap {
         ClassLoader pcl = new PathClassLoader(apkPath != null ? apkPath : "", libPath, parent);
         HookBridge.trustClassLoader(pcl);
         return pcl;
+    }
+
+    /**
+     * Load `META-INF/xposed/native_init.list` libraries THROUGH the module's OWN `ClassLoader`
+     * (`Runtime.loadLibrary0` / `nativeLoad`) so `native_init` and Java `System.loadLibrary()`
+     * share the EXACT single `soinfo` instance inside the module's Android linker namespace
+     * (1:1 parity with official LSPosed — prevents duplicate `.so` mappings & split native state!).
+     */
+    public static void loadNativeInitForClassLoader(ClassLoader modCl, String apkPath, String nativeLibs) {
+        if (nativeLibs == null || nativeLibs.isEmpty()) return;
+        String[] lines = nativeLibs.split("[\r\n]+");
+        for (String raw : lines) {
+            String libName = raw.trim();
+            if (libName.isEmpty() || libName.startsWith("#")) continue;
+            boolean loadedViaCl = false;
+            if (modCl != null) {
+                String shortName = libName;
+                if (shortName.startsWith("lib") && shortName.endsWith(".so") && shortName.length() > 6) {
+                    shortName = shortName.substring(3, shortName.length() - 3);
+                }
+                try {
+                    HookBridge.nativeBeginCaptureNativeInit(libName);
+                    boolean invoked = false;
+                    // Prefer Runtime.loadLibrary0 (exact Android System.loadLibrary path in modCl's linker ns):
+                    // Android 10-17: loadLibrary0(ClassLoader, Class<?>, String)
+                    // Android 9:     loadLibrary0(ClassLoader, String)
+                    try {
+                        Method loadLib0 = Runtime.class.getDeclaredMethod(
+                                "loadLibrary0", ClassLoader.class, Class.class, String.class);
+                        loadLib0.setAccessible(true);
+                        loadLib0.invoke(Runtime.getRuntime(), modCl, null, shortName);
+                        invoked = true;
+                    } catch (NoSuchMethodException ignored) {
+                        try {
+                            Method loadLib0 = Runtime.class.getDeclaredMethod(
+                                    "loadLibrary0", ClassLoader.class, String.class);
+                            loadLib0.setAccessible(true);
+                            loadLib0.invoke(Runtime.getRuntime(), modCl, shortName);
+                            invoked = true;
+                        } catch (NoSuchMethodException ignored2) {
+                        }
+                    }
+                    // Fallback: Runtime.nativeLoad(fullPath, modCl[, null])
+                    if (!invoked && modCl instanceof dalvik.system.BaseDexClassLoader) {
+                        String fullPath = ((dalvik.system.BaseDexClassLoader) modCl).findLibrary(shortName);
+                        if (fullPath != null && !fullPath.isEmpty()) {
+                            try {
+                                Method nativeLoad = Runtime.class.getDeclaredMethod(
+                                        "nativeLoad", String.class, ClassLoader.class, Class.class);
+                                nativeLoad.setAccessible(true);
+                                nativeLoad.invoke(null, fullPath, modCl, null);
+                                invoked = true;
+                            } catch (NoSuchMethodException ignored) {
+                                Method nativeLoad = Runtime.class.getDeclaredMethod(
+                                        "nativeLoad", String.class, ClassLoader.class);
+                                nativeLoad.setAccessible(true);
+                                nativeLoad.invoke(null, fullPath, modCl);
+                                invoked = true;
+                            }
+                        }
+                    }
+                    if (invoked) {
+                        loadedViaCl = HookBridge.nativeFinishCaptureNativeInit(libName);
+                    } else {
+                        HookBridge.nativeFinishCaptureNativeInit(libName);
+                    }
+                } catch (Throwable t) {
+                    HookBridge.nativeFinishCaptureNativeInit(libName);
+                    IpcBridge.sendLog(5, "LSPosed-NG",
+                            "ClassLoader native_init load fallback for " + libName + ": " + t);
+                }
+            }
+            if (!loadedViaCl) {
+                HookBridge.nativeLoadNativeInit(apkPath, libName);
+            }
+        }
     }
 
     /**

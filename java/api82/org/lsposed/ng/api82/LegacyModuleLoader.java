@@ -38,6 +38,9 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, frameworkClassLoader);
+                if (!spec.nativeLibs.isEmpty()) {
+                    Bootstrap.loadNativeInitForClassLoader(modCl, spec.apkPath, spec.nativeLibs);
+                }
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG",
                         "Failed to create ClassLoader for API 82 module " + spec.packageName + ":\n"

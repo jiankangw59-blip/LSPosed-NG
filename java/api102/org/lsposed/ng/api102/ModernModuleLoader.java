@@ -37,6 +37,9 @@ public final class ModernModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, frameworkClassLoader);
+                if (!spec.nativeLibs.isEmpty()) {
+                    Bootstrap.loadNativeInitForClassLoader(modCl, spec.apkPath, spec.nativeLibs);
+                }
                 impl = new ModernXposedImpl(spec.packageName, spec.apkPath, (spec.modFlags & (1 << 2)) != 0);
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG",

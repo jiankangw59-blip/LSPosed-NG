@@ -65,6 +65,12 @@ bool g_dlopen_hooked = false;
 
 void *(*g_orig_do_dlopen)(const char *name, int flags, const android_dlextinfo *extinfo, const void *caller_addr) = nullptr;
 
+// Thread-local capture state so `Runtime.loadLibrary0(modCl, ...)` loads `native_init.list`
+// inside the module's OWN PathClassLoader linker namespace (`clns-N`), sharing the EXACT
+// single `.so` instance & BSS with Java `System.loadLibrary()` (1:1 official LSPosed parity!).
+thread_local const char *tl_capture_target = nullptr;
+thread_local void *tl_captured_handle = nullptr;
+
 void notify_native_module_loaded(const char *name, void *handle) {
     if (!name || !handle) return;
     NativeOnModuleLoaded snapshot[MAX_NATIVE_CALLBACKS];
@@ -89,6 +95,12 @@ void notify_native_module_loaded(const char *name, void *handle) {
 void *hooked_do_dlopen(const char *name, int flags, const android_dlextinfo *extinfo, const void *caller_addr) {
     void *handle = g_orig_do_dlopen ? g_orig_do_dlopen(name, flags, extinfo, caller_addr) : nullptr;
     if (handle && name) {
+        if (tl_capture_target != nullptr) {
+            if (strstr(name, tl_capture_target) != nullptr) {
+                tl_captured_handle = handle;
+            }
+            return handle;
+        }
         notify_native_module_loaded(name, handle);
     }
     return handle;
@@ -123,6 +135,32 @@ int native_api_hook_func(void *func, void *replace, void **backup) {
 int native_api_unhook_func(void *func) {
     if (!func) return -1;
     return DobbyDestroy(func);
+}
+
+void invoke_native_init_on_handle(void *handle, const char *lib_name) {
+    if (!handle) return;
+    auto init_fn = reinterpret_cast<NativeInitFn>(dlsym(handle, "native_init"));
+    if (!init_fn) {
+        LOGW("native_init: symbol native_init not found in %s", lib_name ? lib_name : "unknown");
+        return;
+    }
+
+    static const NativeAPIEntries entries = {
+        .version = 2,
+        .hook_func = native_api_hook_func,
+        .unhook_func = native_api_unhook_func,
+    };
+    NativeOnModuleLoaded cb = init_fn(&entries);
+    if (cb) {
+        pthread_mutex_lock(&g_native_cb_mutex);
+        ensure_dlopen_hooked();
+        if (g_native_callback_count < MAX_NATIVE_CALLBACKS) {
+            g_native_callbacks[g_native_callback_count++] = cb;
+        }
+        pthread_mutex_unlock(&g_native_cb_mutex);
+    }
+    LOGI("native_init: initialized %s (handle=%p cb=%p)",
+         lib_name ? lib_name : "unknown", handle, reinterpret_cast<void *>(cb));
 }
 
 void load_single_native_module(const char *apk_path, const char *lib_name) {
@@ -160,27 +198,7 @@ void load_single_native_module(const char *apk_path, const char *lib_name) {
         return;
     }
 
-    auto init_fn = reinterpret_cast<NativeInitFn>(dlsym(handle, "native_init"));
-    if (!init_fn) {
-        LOGW("native_init: symbol native_init not found in %s", lib_name);
-        return;
-    }
-
-    static const NativeAPIEntries entries = {
-        .version = 2,
-        .hook_func = native_api_hook_func,
-        .unhook_func = native_api_unhook_func,
-    };
-    NativeOnModuleLoaded cb = init_fn(&entries);
-    if (cb) {
-        pthread_mutex_lock(&g_native_cb_mutex);
-        ensure_dlopen_hooked();
-        if (g_native_callback_count < MAX_NATIVE_CALLBACKS) {
-            g_native_callbacks[g_native_callback_count++] = cb;
-        }
-        pthread_mutex_unlock(&g_native_cb_mutex);
-    }
-    LOGI("native_init: initialized %s (cb=%p)", lib_name, reinterpret_cast<void *>(cb));
+    invoke_native_init_on_handle(handle, lib_name);
 }
 
 // Convert arbitrary standard UTF-8 bytes (including 4-byte emoji / surrogate pairs)
@@ -532,6 +550,40 @@ jobject JNICALL native_invoke_nonvirtual(JNIEnv *env,
     return result;
 }
 
+// Begin capturing the `void *handle` loaded via `Runtime.loadLibrary0(modCl, shortName)`
+// so `native_init` runs on the EXACT same `soinfo` instance in `modCl`'s linker namespace.
+void JNICALL native_begin_capture_native_init(JNIEnv *env, jclass, jstring jlib_name) {
+    pthread_mutex_lock(&g_native_cb_mutex);
+    ensure_dlopen_hooked();
+    pthread_mutex_unlock(&g_native_cb_mutex);
+
+    tl_captured_handle = nullptr;
+    static thread_local char tl_name_buf[256];
+    tl_name_buf[0] = '\0';
+    if (jlib_name) {
+        const char *s = env->GetStringUTFChars(jlib_name, nullptr);
+        if (s) {
+            strncpy(tl_name_buf, s, sizeof(tl_name_buf) - 1);
+            tl_name_buf[sizeof(tl_name_buf) - 1] = '\0';
+            env->ReleaseStringUTFChars(jlib_name, s);
+        }
+    }
+    tl_capture_target = tl_name_buf[0] != '\0' ? tl_name_buf : ".so";
+}
+
+jboolean JNICALL native_finish_capture_native_init(JNIEnv *env, jclass, jstring jlib_name) {
+    void *handle = tl_captured_handle;
+    tl_capture_target = nullptr;
+    tl_captured_handle = nullptr;
+    if (!handle) {
+        return JNI_FALSE;
+    }
+    const char *lib_name = jlib_name ? env->GetStringUTFChars(jlib_name, nullptr) : "unknown";
+    invoke_native_init_on_handle(handle, lib_name);
+    if (jlib_name) env->ReleaseStringUTFChars(jlib_name, lib_name);
+    return JNI_TRUE;
+}
+
 void JNICALL native_load_native_init(JNIEnv *env, jclass, jstring japk_path, jstring jnative_libs) {
     if (!jnative_libs) return;
     const char *apk_path = japk_path ? env->GetStringUTFChars(japk_path, nullptr) : "";
@@ -803,6 +855,8 @@ bool register_jni_natives(JNIEnv *env, jobject fw_classloader) {
         {"findClassInitializer", "(Ljava/lang/Class;)Ljava/lang/reflect/Method;", reinterpret_cast<void *>(native_find_class_initializer)},
         {"nativeInvokeNonVirtual", "(Ljava/lang/reflect/Executable;Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;", reinterpret_cast<void *>(native_invoke_nonvirtual)},
         {"nativeLoadNativeInit", "(Ljava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void *>(native_load_native_init)},
+        {"nativeBeginCaptureNativeInit", "(Ljava/lang/String;)V", reinterpret_cast<void *>(native_begin_capture_native_init)},
+        {"nativeFinishCaptureNativeInit", "(Ljava/lang/String;)Z", reinterpret_cast<void *>(native_finish_capture_native_init)},
     };
     if (env->RegisterNatives(hook_bridge_cls, hook_methods, sizeof(hook_methods) / sizeof(hook_methods[0])) != 0) {
         env->ExceptionClear();

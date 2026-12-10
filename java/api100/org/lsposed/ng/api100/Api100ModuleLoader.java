@@ -38,6 +38,9 @@ public final class Api100ModuleLoader implements Bootstrap.ApiLayerBridge {
             try {
                 modCl = Bootstrap.createModuleClassLoader(
                         spec.dexBuffers, spec.apkPath, api100ClassLoader);
+                if (!spec.nativeLibs.isEmpty()) {
+                    Bootstrap.loadNativeInitForClassLoader(modCl, spec.apkPath, spec.nativeLibs);
+                }
                 impl = new Api100XposedImpl(spec.packageName, spec.apkPath);
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG",

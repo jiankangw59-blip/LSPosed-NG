@@ -60,7 +60,7 @@ public final class HookBridge {
 
     public static final class InvocationChain {
         private final HookSlot slot;
-        private final List<HookEntry> entries;
+        private final HookEntry[] entries;
         private final int index;
         private final Object thisObject;
         private final Object[] args;
@@ -68,7 +68,7 @@ public final class HookBridge {
         Object proceedResult = null;
         Throwable proceedThrowable = null;
 
-        InvocationChain(HookSlot slot, List<HookEntry> entries, int index, Object thisObject, Object[] args) {
+        InvocationChain(HookSlot slot, HookEntry[] entries, int index, Object thisObject, Object[] args) {
             this.slot = slot;
             this.entries = entries;
             this.index = index;
@@ -115,8 +115,8 @@ public final class HookBridge {
         }
 
         private Object dispatchNext(Object newThis, Object[] effectiveArgs) throws Throwable {
-            for (int i = index; i < entries.size(); i++) {
-                HookEntry entry = entries.get(i);
+            for (int i = index; i < entries.length; i++) {
+                HookEntry entry = entries[i];
                 if (!entry.active) continue;
                 Interceptor fn = entry.interceptor;
                 if (fn == null) continue;
@@ -153,7 +153,7 @@ public final class HookBridge {
         public final Executable target;
         public final boolean isStatic;
         public final Method backup;
-        private final CopyOnWriteArrayList<HookEntry> entries = new CopyOnWriteArrayList<>();
+        private volatile HookEntry[] entries = new HookEntry[0];
 
         HookSlot(Executable target, Method backup) {
             this.target = target;
@@ -183,7 +183,7 @@ public final class HookBridge {
                     callArgs = new Object[0];
                 }
             }
-            List<HookEntry> snapshot = new ArrayList<>(entries);
+            HookEntry[] snapshot = entries;
             InvocationChain root = new InvocationChain(this, snapshot, 0, thisObj, callArgs);
             return root.proceed();
         }
@@ -197,28 +197,36 @@ public final class HookBridge {
         }
 
         public Object invokeChainUpTo(int maxPriority, Object thisObj, Object[] args) throws Throwable {
-            List<HookEntry> filtered = new ArrayList<>();
-            for (HookEntry e : entries) {
+            HookEntry[] cur = entries;
+            List<HookEntry> filtered = new ArrayList<>(cur.length);
+            for (HookEntry e : cur) {
                 if (e.active && e.priority <= maxPriority) {
                     filtered.add(e);
                 }
             }
-            InvocationChain chain = new InvocationChain(this, filtered, 0, thisObj, args != null ? args : new Object[0]);
+            InvocationChain chain = new InvocationChain(
+                    this, filtered.toArray(new HookEntry[0]), 0, thisObj, args != null ? args : new Object[0]);
             return chain.proceed();
         }
 
         synchronized void addEntry(HookEntry entry) {
-            List<HookEntry> copy = new ArrayList<>(entries);
+            HookEntry[] cur = entries;
+            List<HookEntry> copy = new ArrayList<>(cur.length + 1);
+            Collections.addAll(copy, cur);
             copy.add(entry);
             // Higher priority runs first (descending order), matching Xposed/libxposed semantics.
             Collections.sort(copy, (a, b) -> Integer.compare(b.priority, a.priority));
-            entries.clear();
-            entries.addAll(copy);
+            entries = copy.toArray(new HookEntry[0]);
         }
 
         synchronized void removeEntry(HookEntry entry) {
             entry.active = false;
-            entries.remove(entry);
+            HookEntry[] cur = entries;
+            List<HookEntry> copy = new ArrayList<>(cur.length);
+            for (HookEntry e : cur) {
+                if (e != entry && e.active) copy.add(e);
+            }
+            entries = copy.toArray(new HookEntry[0]);
         }
     }
 
@@ -387,4 +395,6 @@ public final class HookBridge {
     public static native Method findClassInitializer(Class<?> clazz);
     public static native Object nativeInvokeNonVirtual(Executable target, Class<?> declaringClass, Object receiver, String shorty, Object[] args);
     public static native void nativeLoadNativeInit(String apkPath, String nativeLibs);
+    public static native void nativeBeginCaptureNativeInit(String libName);
+    public static native boolean nativeFinishCaptureNativeInit(String libName);
 }
