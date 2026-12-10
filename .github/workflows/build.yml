@@ -126,7 +126,7 @@ jobs:
           DEXBUILDER_A="$(find third_party/lsplant/lsplant -name 'libdex_builder_static.a' | head -n 1)"
           DOBBY_INC="$(dirname "$(find third_party/dobby/extracted -name 'dobby.h' | head -n 1)")"
           DOBBY_A="$(find third_party/dobby/extracted -path '*arm64-v8a*' -name '*.a' | head -n 1)"
-          LIBCXX_INC="$(dirname "$(find third_party/libcxx/extracted -name 'string_view' | head -n 1)")"
+          LIBCXX_INC="$(dirname "$(find third_party/libcxx/extracted -path '*/include/string_view' | head -n 1)")"
           LIBCXX_A="$(find third_party/libcxx/extracted -path '*arm64-v8a*' -name '*.a' | head -n 1)"
 
           echo "LSPLANT_A=$LSPLANT_A"
