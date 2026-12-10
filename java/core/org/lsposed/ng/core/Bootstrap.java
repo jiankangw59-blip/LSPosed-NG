@@ -93,7 +93,8 @@ public final class Bootstrap {
 
     private static final Object LOAD_LOCK = new Object();
     private static final List<ApiLayerBridge> ACTIVE_BRIDGES = new ArrayList<>();
-    private static final Set<String> DISPATCHED_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> DISPATCHED_READY_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> DISPATCHED_LOADED_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static volatile ClassLoader sCoreClassLoader = null;
     private static volatile String sTargetPackage = "";
     private static volatile boolean sIsSelfModule = false;
@@ -237,6 +238,11 @@ public final class Bootstrap {
         synchronized (LOAD_LOCK) {
             if (sModulesLoaded) return;
             sModulesLoaded = true;
+            // Official LSPosed parity: deoptimize AOT-inlined boot-image methods
+            // (LoadedApk.makeApplicationInner, Instrumentation.newApplication, etc.)
+            // BEFORE handleBindApplication creates the Application instance!
+            PrebuiltMethodsDeopter.deoptBootMethods();
+            installDexFileTrustHooks();
             ClassLoader cl = sCoreClassLoader;
             if (cl != null) {
                 try {
@@ -247,6 +253,57 @@ public final class Bootstrap {
                 }
             }
         }
+    }
+
+    private static volatile boolean sDexTrustHooked = false;
+
+    /**
+     * Exact parity with official LSPosed (`Ln2` + `Lw`): mark dynamically opened DEX cookies
+     * trusted so module-loaded DEX files (DexKit, dynamic plugins) bypass hidden-API checks.
+     */
+    private static void installDexFileTrustHooks() {
+        if (sDexTrustHooked) return;
+        sDexTrustHooked = true;
+        try {
+            Class<?> dexFileCls = Class.forName("dalvik.system.DexFile");
+            for (Method m : dexFileCls.getDeclaredMethods()) {
+                String name = m.getName();
+                if ("openDexFile".equals(name) || "openInMemoryDexFile".equals(name)
+                        || "openInMemoryDexFiles".equals(name)) {
+                    HookBridge.registerHook(m, "lspd-ng:dex-trust:" + name, Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                Object cookie = chain.proceed();
+                                if (cookie != null) {
+                                    ClassLoader callerCl = null;
+                                    Object[] args = chain.getArgsArray();
+                                    for (Object a : args) {
+                                        if (a instanceof ClassLoader) {
+                                            callerCl = (ClassLoader) a;
+                                            break;
+                                        }
+                                    }
+                                    if (callerCl != null && isModuleClassLoader(callerCl)) {
+                                        HookBridge.setTrusted(cookie);
+                                    }
+                                }
+                                return cookie;
+                            });
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isModuleClassLoader(ClassLoader cl) {
+        ClassLoader coreCl = sCoreClassLoader;
+        if (coreCl == null) return false;
+        ClassLoader cur = cl;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur == coreCl) return true;
+            cur = cur.getParent();
+        }
+        return false;
     }
 
     // Pinned 4 KiB read-only page-cache mappings of loaded module base.apk files so
@@ -466,7 +523,17 @@ public final class Bootstrap {
         try {
             Class<?> loadedApkCls = Class.forName("android.app.LoadedApk");
             for (Method m : loadedApkCls.getDeclaredMethods()) {
-                if ("createOrUpdateClassLoaderLocked".equals(m.getName())) {
+                if ("createAppFactory".equals(m.getName())) {
+                    HookBridge.registerHook(m, "lspd-ng:loaded-apk-factory", Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                ensureModulesLoaded();
+                                Object loadedApk = chain.getThisObject();
+                                if (loadedApk != null) {
+                                    dispatchPackageLoadedOnly(loadedApkCls, loadedApk);
+                                }
+                                return chain.proceed();
+                            });
+                } else if ("createOrUpdateClassLoaderLocked".equals(m.getName())) {
                     HookBridge.registerHook(m, "lspd-ng:loaded-apk", Integer.MAX_VALUE,
                             HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
                                 Object res = chain.proceed();
@@ -477,11 +544,62 @@ public final class Bootstrap {
                                 }
                                 return res;
                             });
-                    break;
                 }
             }
         } catch (Throwable t) {
             IpcBridge.sendLog(6, "LSPosed-NG", "Failed to install LoadedApk hook: " + t);
+        }
+    }
+
+    private static boolean shouldSkipLoadedApk(Class<?> loadedApkCls, Object loadedApk, String pkg) {
+        if (pkg == null || pkg.isEmpty() || "android".equals(pkg)) return true;
+        try {
+            java.lang.reflect.Field incField = loadedApkCls.getDeclaredField("mIncludeCode");
+            incField.setAccessible(true);
+            if (!incField.getBoolean(loadedApk)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void dispatchPackageLoadedOnly(Class<?> loadedApkCls, Object loadedApk) {
+        try {
+            java.lang.reflect.Field pkgField = loadedApkCls.getDeclaredField("mPackageName");
+            pkgField.setAccessible(true);
+            String pkg = (String) pkgField.get(loadedApk);
+            if (shouldSkipLoadedApk(loadedApkCls, loadedApk, pkg)) return;
+
+            ClassLoader defaultCl = null;
+            try {
+                java.lang.reflect.Field dclField = loadedApkCls.getDeclaredField("mDefaultClassLoader");
+                dclField.setAccessible(true);
+                defaultCl = (ClassLoader) dclField.get(loadedApk);
+            } catch (NoSuchFieldException ignored) {
+            }
+            if (defaultCl == null) {
+                java.lang.reflect.Field clField = loadedApkCls.getDeclaredField("mClassLoader");
+                clField.setAccessible(true);
+                defaultCl = (ClassLoader) clField.get(loadedApk);
+            }
+            if (defaultCl == null) return;
+
+            String key = pkg + "@" + System.identityHashCode(loadedApk);
+            if (!DISPATCHED_LOADED_KEYS.add(key)) return;
+
+            java.lang.reflect.Field aiField = loadedApkCls.getDeclaredField("mApplicationInfo");
+            aiField.setAccessible(true);
+            ApplicationInfo ai = (ApplicationInfo) aiField.get(loadedApk);
+
+            boolean isFirst = !sFirstPackageDispatched
+                    && (sTargetPackage.isEmpty() || pkg.equals(sTargetPackage));
+            if (ACTIVE_BRIDGES.isEmpty()) return;
+            for (ApiLayerBridge b : ACTIVE_BRIDGES) {
+                b.onPackageLoaded(pkg, ai, defaultCl, isFirst);
+            }
+        } catch (Throwable t) {
+            IpcBridge.sendLog(6, "LSPosed-NG", "dispatchPackageLoadedOnly error:\n" + Log.getStackTraceString(t));
         }
     }
 
@@ -490,14 +608,15 @@ public final class Bootstrap {
             java.lang.reflect.Field pkgField = loadedApkCls.getDeclaredField("mPackageName");
             pkgField.setAccessible(true);
             String pkg = (String) pkgField.get(loadedApk);
+            if (shouldSkipLoadedApk(loadedApkCls, loadedApk, pkg)) return;
 
             java.lang.reflect.Field clField = loadedApkCls.getDeclaredField("mClassLoader");
             clField.setAccessible(true);
             ClassLoader cl = (ClassLoader) clField.get(loadedApk);
-            if (pkg == null || cl == null) return;
+            if (cl == null) return;
 
             String dedupKey = pkg + "@" + System.identityHashCode(cl);
-            if (!DISPATCHED_KEYS.add(dedupKey)) return;
+            if (!DISPATCHED_READY_KEYS.add(dedupKey)) return;
 
             java.lang.reflect.Field aiField = loadedApkCls.getDeclaredField("mApplicationInfo");
             aiField.setAccessible(true);
@@ -520,17 +639,24 @@ public final class Bootstrap {
             } catch (NoSuchFieldException ignored) {
             }
 
-            boolean isFirst = !sFirstPackageDispatched;
-            sFirstPackageDispatched = true;
+            boolean isFirst = !sFirstPackageDispatched
+                    && (sTargetPackage.isEmpty() || pkg.equals(sTargetPackage));
+            if (isFirst) {
+                sFirstPackageDispatched = true;
+            }
 
             if (sIsSelfModule && pkg.equals(sTargetPackage)) {
                 SelfXposedService.deliverIfPresent(cl, pkg);
             }
 
             if (ACTIVE_BRIDGES.isEmpty()) return;
+            String loadedKey = pkg + "@" + System.identityHashCode(loadedApk);
+            boolean needLoadedFallback = DISPATCHED_LOADED_KEYS.add(loadedKey);
             IpcBridge.sendLog(4, "LSPosed-NG", "Dispatching package " + pkg + " (first=" + isFirst + ", bridges=" + ACTIVE_BRIDGES.size() + ")");
             for (ApiLayerBridge b : ACTIVE_BRIDGES) {
-                b.onPackageLoaded(pkg, ai, defaultCl, isFirst);
+                if (needLoadedFallback) {
+                    b.onPackageLoaded(pkg, ai, defaultCl, isFirst);
+                }
                 b.onPackageReady(pkg, ai, cl, factory, isFirst);
             }
         } catch (Throwable t) {
