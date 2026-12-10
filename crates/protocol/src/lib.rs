@@ -38,6 +38,12 @@ pub enum OpCode {
     RemoteFileList = 0x0007,
     RemoteFileOpen = 0x0008,
     HookDebugRecord = 0x0009,
+    RemotePrefsSet = 0x000A,
+    RemotePrefsDelete = 0x000B,
+    RemoteFileOpenRw = 0x000C,
+    RemoteFileDelete = 0x000D,
+    LogsOpenFd = 0x000E,
+    ManagerOp = 0x000F,
     CtlRequest = 0x0100,
     CtlResponse = 0x0101,
     Error = 0xFFFF,
@@ -55,6 +61,12 @@ impl OpCode {
             0x0007 => Some(Self::RemoteFileList),
             0x0008 => Some(Self::RemoteFileOpen),
             0x0009 => Some(Self::HookDebugRecord),
+            0x000A => Some(Self::RemotePrefsSet),
+            0x000B => Some(Self::RemotePrefsDelete),
+            0x000C => Some(Self::RemoteFileOpenRw),
+            0x000D => Some(Self::RemoteFileDelete),
+            0x000E => Some(Self::LogsOpenFd),
+            0x000F => Some(Self::ManagerOp),
             0x0100 => Some(Self::CtlRequest),
             0x0101 => Some(Self::CtlResponse),
             0xFFFF => Some(Self::Error),
@@ -72,6 +84,7 @@ pub mod api_flags {
     pub const ENABLE_RESOURCES_HOOK: u8 = 1 << 4;
     pub const NEED_API_100: u8 = 1 << 5;
     pub const IS_SELF_MODULE: u8 = 1 << 6;
+    pub const IS_PARASITIC_HOST: u8 = 1 << 7;
 }
 
 /// Target ABI enum matching `native/common/ipc_protocol.h`.
@@ -243,16 +256,17 @@ pub struct PreloadedPrefBlob {
 pub struct InjectedModuleDescriptor {
     /// 82 for Legacy Xposed API, 100/101/102 for Modern libxposed API.
     pub api_version: u16,
-    /// Bit 0 = static_scope, Bit 1 = supports_hot_reload.
+    /// Bit 0 = static_scope, Bit 1 = supports_hot_reload, Bit 2 = protective_exception_mode.
     pub flags: u16,
     pub package_name: String,
     pub apk_path: String,
     /// Newline-separated init entry classes (`xposed_init` or `META-INF/xposed/java_init.list`).
     pub init_classes: String,
-    /// Extracted raw `classes*.dex` blobs from the module APK (loaded purely via InMemoryDexClassLoader).
+    /// Newline-separated native init `.so` names (`META-INF/xposed/native_init.list`).
+    pub native_libs: String,
+    /// Optional extracted raw `classes*.dex` blobs (fallback if PathClassLoader cannot read APK).
     pub dex_blobs: Vec<Vec<u8>>,
-    /// Preloaded preferences (from module `shared_prefs/*.xml` + SQLite `module_configs`) so
-    /// `XSharedPreferences` and `getRemotePreferences` work 100% under SUSFS + Android 16 SELinux!
+    /// Preloaded preferences (from module `shared_prefs/*.xml` + SQLite `module_configs`).
     pub prefs: Vec<PreloadedPrefBlob>,
 }
 
@@ -308,6 +322,7 @@ impl ZygiskCheckReply {
             let pkg = m.package_name.as_bytes();
             let apk = m.apk_path.as_bytes();
             let init = m.init_classes.as_bytes();
+            let nlibs = m.native_libs.as_bytes();
             out.extend_from_slice(&m.api_version.to_le_bytes());
             out.extend_from_slice(&m.flags.to_le_bytes());
             out.extend_from_slice(&(m.dex_blobs.len() as u16).to_le_bytes());
@@ -315,9 +330,11 @@ impl ZygiskCheckReply {
             out.extend_from_slice(&(pkg.len() as u16).to_le_bytes());
             out.extend_from_slice(&(apk.len() as u16).to_le_bytes());
             out.extend_from_slice(&(init.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(nlibs.len() as u16).to_le_bytes());
             out.extend_from_slice(pkg);
             out.extend_from_slice(apk);
             out.extend_from_slice(init);
+            out.extend_from_slice(nlibs);
             for dex in &m.dex_blobs {
                 out.extend_from_slice(&(dex.len() as u32).to_le_bytes());
                 out.extend_from_slice(dex);
@@ -366,7 +383,7 @@ impl ZygiskCheckReply {
 
         let mut modules = Vec::with_capacity(mod_count);
         for _ in 0..mod_count {
-            if buf.len() < pos + 14 {
+            if buf.len() < pos + 16 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "module descriptor truncated",
@@ -379,8 +396,9 @@ impl ZygiskCheckReply {
             let pkg_len = u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
             let apk_len = u16::from_le_bytes([buf[pos + 10], buf[pos + 11]]) as usize;
             let init_len = u16::from_le_bytes([buf[pos + 12], buf[pos + 13]]) as usize;
-            pos += 14;
-            if buf.len() < pos + pkg_len + apk_len + init_len {
+            let nlibs_len = u16::from_le_bytes([buf[pos + 14], buf[pos + 15]]) as usize;
+            pos += 16;
+            if buf.len() < pos + pkg_len + apk_len + init_len + nlibs_len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "module descriptor strings truncated",
@@ -392,6 +410,8 @@ impl ZygiskCheckReply {
             pos += apk_len;
             let init_classes = String::from_utf8_lossy(&buf[pos..pos + init_len]).into_owned();
             pos += init_len;
+            let native_libs = String::from_utf8_lossy(&buf[pos..pos + nlibs_len]).into_owned();
+            pos += nlibs_len;
 
             let mut dex_blobs = Vec::with_capacity(dex_count);
             for _ in 0..dex_count {
@@ -425,6 +445,7 @@ impl ZygiskCheckReply {
                 package_name,
                 apk_path,
                 init_classes,
+                native_libs,
                 dex_blobs,
                 prefs,
             });
@@ -552,6 +573,24 @@ pub struct DaemonSettings {
     pub enable_resources_hook: bool,
     pub hide_from_non_scoped: bool,
     pub hook_debug_enabled: bool,
+    #[serde(default)]
+    pub log_to_daemon: bool,
+    #[serde(default = "default_true")]
+    pub status_notification: bool,
+    #[serde(default)]
+    pub dex_obfuscate: bool,
+    #[serde(default)]
+    pub api_protection: bool,
+    #[serde(default = "default_true")]
+    pub cli_enabled: bool,
+    #[serde(default)]
+    pub disable_safe_mode: bool,
+    #[serde(default = "default_true")]
+    pub force_show_icons: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DaemonSettings {
@@ -559,9 +598,16 @@ impl Default for DaemonSettings {
         Self {
             verbose_log: false,
             dex2oat_wrapper: true,
-            enable_resources_hook: false,
+            enable_resources_hook: true,
             hide_from_non_scoped: true,
             hook_debug_enabled: false,
+            log_to_daemon: false,
+            status_notification: true,
+            dex_obfuscate: false,
+            api_protection: false,
+            cli_enabled: true,
+            disable_safe_mode: false,
+            force_show_icons: true,
         }
     }
 }
@@ -684,6 +730,7 @@ mod tests {
                 package_name: "io.example.mod".into(),
                 apk_path: "/data/app/base.apk".into(),
                 init_classes: "io.example.mod.Entry".into(),
+                native_libs: "libmod_native.so".into(),
                 dex_blobs: vec![b"dex\n035\0mod".to_vec()],
                 prefs: vec![PreloadedPrefBlob {
                     group_name: "ModulePrefs".into(),

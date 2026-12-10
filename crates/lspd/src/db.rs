@@ -185,18 +185,173 @@ impl ConfigDb {
     }
 
     pub fn set_module_enabled(&self, pkg_name: &str, enabled: bool) -> rusqlite::Result<bool> {
+        self.set_module_enabled_user(pkg_name, 0, enabled)
+    }
+
+    pub fn set_module_enabled_user(
+        &self,
+        pkg_name: &str,
+        user_id: i32,
+        enabled: bool,
+    ) -> rusqlite::Result<bool> {
         if self.get_module(pkg_name)?.is_none() {
             return Ok(false);
         }
         self.conn.execute(
             r#"
             INSERT INTO modules_state (module_pkg_name, user_id, enabled)
-            VALUES (?1, 0, ?2)
+            VALUES (?1, ?2, ?3)
             ON CONFLICT(module_pkg_name, user_id) DO UPDATE SET enabled = excluded.enabled
             "#,
-            params![pkg_name, i32::from(enabled)],
+            params![pkg_name, user_id, i32::from(enabled)],
         )?;
         Ok(true)
+    }
+
+    pub fn set_scope_request_blocked(
+        &self,
+        pkg_name: &str,
+        user_id: i32,
+        blocked: bool,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO modules_state (module_pkg_name, user_id, enabled, scope_request_blocked)
+            VALUES (?1, ?2, 0, ?3)
+            ON CONFLICT(module_pkg_name, user_id) DO UPDATE SET scope_request_blocked = excluded.scope_request_blocked
+            "#,
+            params![pkg_name, user_id, i32::from(blocked)],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_module_enabled_users(&self, pkg_name: &str) -> rusqlite::Result<Vec<(i32, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT user_id, enabled FROM modules_state WHERE module_pkg_name = ?1 ORDER BY user_id ASC",
+        )?;
+        let rows = stmt.query_map(params![pkg_name], |r| {
+            Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)? != 0))
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_enabled_modules_by_user(&self) -> rusqlite::Result<HashMap<i32, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT user_id, module_pkg_name FROM modules_state WHERE enabled = 1 ORDER BY user_id ASC, module_pkg_name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map: HashMap<i32, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (uid, pkg) = row?;
+            map.entry(uid).or_default().push(pkg);
+        }
+        Ok(map)
+    }
+
+    pub fn update_scope_batch(
+        &self,
+        module_pkg: &str,
+        added: &[ScopeTarget],
+        removed: &[ScopeTarget],
+    ) -> rusqlite::Result<bool> {
+        if self.get_module(module_pkg)?.is_none() {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for t in removed {
+            tx.execute(
+                "DELETE FROM scope WHERE module_pkg_name = ?1 AND app_pkg_name = ?2 AND user_id = ?3",
+                params![module_pkg, t.app_pkg_name, t.user_id],
+            )?;
+        }
+        for t in added {
+            tx.execute(
+                "INSERT OR IGNORE INTO scope (module_pkg_name, app_pkg_name, user_id) VALUES (?1, ?2, ?3)",
+                params![module_pkg, t.app_pkg_name, t.user_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_automatic_add_modules(&self) -> Vec<String> {
+        let Ok(raw) = self.conn.query_row(
+            r#"SELECT "value" FROM lspd_ng_settings WHERE "key" = 'automatic_add_modules'"#,
+            [],
+            |r| r.get::<_, String>(0),
+        ) else {
+            return Vec::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn set_automatic_add(&self, pkg_name: &str, enabled: bool) -> rusqlite::Result<bool> {
+        let mut list = self.get_automatic_add_modules();
+        if enabled {
+            if !list.iter().any(|p| p == pkg_name) {
+                list.push(pkg_name.to_string());
+            }
+        } else {
+            list.retain(|p| p != pkg_name);
+        }
+        let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            r#"
+            INSERT INTO lspd_ng_settings ("key", "value") VALUES ('automatic_add_modules', ?1)
+            ON CONFLICT("key") DO UPDATE SET "value" = excluded."value"
+            "#,
+            params![json],
+        )?;
+        Ok(true)
+    }
+
+    pub fn update_remote_prefs(
+        &self,
+        module_pkg: &str,
+        user_id: i32,
+        group: &str,
+        clear: bool,
+        deletes: &[String],
+        puts: &[(String, Vec<u8>)],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if clear {
+            tx.execute(
+                "DELETE FROM module_configs WHERE module_pkg_name = ?1 AND user_id = ?2 AND group_name = ?3",
+                params![module_pkg, user_id, group],
+            )?;
+        }
+        for k in deletes {
+            tx.execute(
+                "DELETE FROM module_configs WHERE module_pkg_name = ?1 AND user_id = ?2 AND group_name = ?3 AND key_name = ?4",
+                params![module_pkg, user_id, group, k],
+            )?;
+        }
+        for (k, blob) in puts {
+            tx.execute(
+                r#"
+                INSERT INTO module_configs (module_pkg_name, user_id, group_name, key_name, data)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(module_pkg_name, user_id, group_name, key_name) DO UPDATE SET data = excluded.data
+                "#,
+                params![module_pkg, user_id, group, k, blob],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_remote_prefs(
+        &self,
+        module_pkg: &str,
+        user_id: i32,
+        group: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM module_configs WHERE module_pkg_name = ?1 AND user_id = ?2 AND group_name = ?3",
+            params![module_pkg, user_id, group],
+        )?;
+        Ok(())
     }
 
     pub fn disable_all_modules(&self) -> rusqlite::Result<usize> {
@@ -440,8 +595,69 @@ impl ConfigDb {
         Ok(map)
     }
 
+    fn read_lspd_config_bool(&self, key: &str) -> Option<bool> {
+        let blob: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT data FROM lspd_configs WHERE key_name = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        // Java ObjectOutputStream Boolean ends with `xp\x00` or `xp\x01`
+        blob.last().map(|&b| b != 0)
+    }
+
+    fn write_lspd_config_bool(&self, key: &str, val: bool) -> rusqlite::Result<()> {
+        // Exact Java ObjectOutputStream serialized java.lang.Boolean bytes
+        let mut blob: Vec<u8> = vec![
+            0xAC, 0xED, 0x00, 0x05, 0x73, 0x72, 0x00, 0x11,
+            b'j', b'a', b'v', b'a', b'.', b'l', b'a', b'n', b'g', b'.',
+            b'B', b'o', b'o', b'l', b'e', b'a', b'n',
+            0xCD, 0x20, 0x72, 0x80, 0xD5, 0x9C, 0xFA, 0xEE,
+            0x02, 0x00, 0x01, 0x5A, 0x00, 0x05,
+            b'v', b'a', b'l', b'u', b'e', 0x78, 0x70,
+        ];
+        blob.push(u8::from(val));
+        self.conn.execute(
+            r#"
+            INSERT INTO lspd_configs (key_name, data) VALUES (?1, ?2)
+            ON CONFLICT(key_name) DO UPDATE SET data = excluded.data
+            "#,
+            params![key, blob],
+        )?;
+        Ok(())
+    }
+
     pub fn load_settings(&self) -> DaemonSettings {
         let mut s = DaemonSettings::default();
+        // First overlay official LSPosed v2.x `lspd_configs` table
+        if let Some(v) = self.read_lspd_config_bool("enable_verbose_log") {
+            s.verbose_log = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_log_to_daemon") {
+            s.log_to_daemon = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_status_notification") {
+            s.status_notification = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_dex_obfuscate") {
+            s.dex_obfuscate = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_api_protection") {
+            s.api_protection = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_hook_debug") {
+            s.hook_debug_enabled = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("enable_cli") {
+            s.cli_enabled = v;
+        }
+        if let Some(v) = self.read_lspd_config_bool("disable_safe_mode") {
+            s.disable_safe_mode = v;
+        }
+
         let Ok(mut stmt) = self
             .conn
             .prepare(r#"SELECT "key", "value" FROM lspd_ng_settings"#)
@@ -461,6 +677,13 @@ impl ConfigDb {
                 "enable_resources_hook" => s.enable_resources_hook = val,
                 "hide_from_non_scoped" => s.hide_from_non_scoped = val,
                 "hook_debug_enabled" => s.hook_debug_enabled = val,
+                "log_to_daemon" => s.log_to_daemon = val,
+                "status_notification" => s.status_notification = val,
+                "dex_obfuscate" => s.dex_obfuscate = val,
+                "api_protection" => s.api_protection = val,
+                "cli_enabled" => s.cli_enabled = val,
+                "disable_safe_mode" => s.disable_safe_mode = val,
+                "force_show_icons" => s.force_show_icons = val,
                 _ => {}
             }
         }
@@ -474,6 +697,13 @@ impl ConfigDb {
             ("enable_resources_hook", s.enable_resources_hook),
             ("hide_from_non_scoped", s.hide_from_non_scoped),
             ("hook_debug_enabled", s.hook_debug_enabled),
+            ("log_to_daemon", s.log_to_daemon),
+            ("status_notification", s.status_notification),
+            ("dex_obfuscate", s.dex_obfuscate),
+            ("api_protection", s.api_protection),
+            ("cli_enabled", s.cli_enabled),
+            ("disable_safe_mode", s.disable_safe_mode),
+            ("force_show_icons", s.force_show_icons),
         ];
         let tx = self.conn.unchecked_transaction()?;
         for (k, v) in pairs {
@@ -486,6 +716,15 @@ impl ConfigDb {
             )?;
         }
         tx.commit()?;
+        // Mirror core flags to official `lspd_configs` so switching back & forth is 100% lossless
+        let _ = self.write_lspd_config_bool("enable_verbose_log", s.verbose_log);
+        let _ = self.write_lspd_config_bool("enable_log_to_daemon", s.log_to_daemon);
+        let _ = self.write_lspd_config_bool("enable_status_notification", s.status_notification);
+        let _ = self.write_lspd_config_bool("enable_dex_obfuscate", s.dex_obfuscate);
+        let _ = self.write_lspd_config_bool("enable_api_protection", s.api_protection);
+        let _ = self.write_lspd_config_bool("enable_hook_debug", s.hook_debug_enabled);
+        let _ = self.write_lspd_config_bool("enable_cli", s.cli_enabled);
+        let _ = self.write_lspd_config_bool("disable_safe_mode", s.disable_safe_mode);
         Ok(())
     }
 }

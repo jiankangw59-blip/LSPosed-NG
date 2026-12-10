@@ -285,12 +285,65 @@ public final class HookBridge {
             if (target instanceof Method) {
                 return ((Method) target).invoke(thisObj, args);
             } else if (target instanceof Constructor<?>) {
+                if (thisObj != null) {
+                    return invokeConstructor((Constructor<?>) target, thisObj, args);
+                }
                 return ((Constructor<?>) target).newInstance(args);
             }
             throw new IllegalArgumentException("Unsupported executable: " + target);
         } catch (InvocationTargetException e) {
             throw e.getCause() != null ? e.getCause() : e;
         }
+    }
+
+    public static Object invokeSpecial(Method target, Object receiver, Object[] args) throws Throwable {
+        if (target == null || receiver == null) {
+            throw new IllegalArgumentException("invokeSpecial requires non-null method and receiver");
+        }
+        if (Modifier.isStatic(target.getModifiers())) {
+            return invokeOriginal(target, null, args);
+        }
+        HookSlot slot = SLOTS.get(target);
+        Method toCall = (slot != null && slot.backup != null) ? slot.backup : target;
+        Class<?> decl = toCall.getDeclaringClass();
+        String shorty = buildShorty(target.getReturnType(), target.getParameterTypes());
+        return nativeInvokeNonVirtual(toCall, decl, receiver, shorty, args != null ? args : new Object[0]);
+    }
+
+    public static Object invokeConstructor(Constructor<?> ctor, Object instance, Object[] args) throws Throwable {
+        if (ctor == null || instance == null) {
+            throw new IllegalArgumentException("invokeConstructor requires non-null ctor and instance");
+        }
+        HookSlot slot = SLOTS.get(ctor);
+        if (slot != null && slot.backup != null) {
+            return slot.invokeBackup(instance, args != null ? args : new Object[0]);
+        }
+        String shorty = buildShorty(void.class, ctor.getParameterTypes());
+        return nativeInvokeNonVirtual(ctor, ctor.getDeclaringClass(), instance, shorty, args != null ? args : new Object[0]);
+    }
+
+    private static String buildShorty(Class<?> retType, Class<?>[] paramTypes) {
+        StringBuilder sb = new StringBuilder(1 + (paramTypes != null ? paramTypes.length : 0));
+        sb.append(typeChar(retType));
+        if (paramTypes != null) {
+            for (Class<?> p : paramTypes) {
+                sb.append(typeChar(p));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static char typeChar(Class<?> c) {
+        if (c == void.class) return 'V';
+        if (c == boolean.class) return 'Z';
+        if (c == byte.class) return 'B';
+        if (c == char.class) return 'C';
+        if (c == short.class) return 'S';
+        if (c == int.class) return 'I';
+        if (c == long.class) return 'J';
+        if (c == float.class) return 'F';
+        if (c == double.class) return 'D';
+        return 'L';
     }
 
     public static Object invokeChain(Executable target, int maxPriority, Object thisObj, Object[] args) throws Throwable {
@@ -332,5 +385,6 @@ public final class HookBridge {
     public static native boolean makeInheritable(Class<?> clazz);
     public static native int gettid();
     public static native Method findClassInitializer(Class<?> clazz);
-    public static native Object nativeInvokeSpecial(Method method, Class<?> declaringClass, Object receiver, Object[] args);
+    public static native Object nativeInvokeNonVirtual(Executable target, Class<?> declaringClass, Object receiver, String shorty, Object[] args);
+    public static native void nativeLoadNativeInit(String apkPath, String nativeLibs);
 }

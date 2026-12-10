@@ -13,6 +13,7 @@ fi
 
 ui_print "- Extracting core files"
 unzip -o "$ZIPFILE" 'module.prop' 'post-fs-data.sh' 'service.sh' 'action.sh' 'emulated-soft-reboot.sh' 'uninstall.sh' 'sepolicy.rule' \
+  'manager.apk' 'launcher.png' \
   'framework-core.dex' 'framework-api82.dex' 'framework-api100.dex' 'framework-api102.dex' 'webroot/*' -d "$MODPATH" >&2
 
 ABI64=""
@@ -55,6 +56,12 @@ fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 chmod 0755 "$MODPATH/lspd" "$MODPATH/lspctl" "$MODPATH/post-fs-data.sh" "$MODPATH/service.sh" "$MODPATH/action.sh" "$MODPATH/emulated-soft-reboot.sh" "$MODPATH/uninstall.sh"
+if [ -d "$MODPATH/zygisk" ]; then
+  set_perm_recursive "$MODPATH/zygisk" 0 0 0755 0644 u:object_r:system_lib_file:s0
+fi
+if [ -d "$MODPATH/lib" ]; then
+  set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
+fi
 if [ -f "$MODPATH/bin/dex2oat64" ]; then
   set_perm "$MODPATH/bin/dex2oat64" 0 2000 0755 u:object_r:dex2oat_exec:s0
 fi

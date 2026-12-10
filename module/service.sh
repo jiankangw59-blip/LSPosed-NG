@@ -2,6 +2,15 @@
 MODDIR=${0%/*}
 mkdir -p /data/adb/lspd/config /data/adb/lspd/run /data/adb/lspd/log
 
+# Ensure official Parasitic Manager APK is staged and readable by com.android.shell
+if [ -f "$MODDIR/manager.apk" ] && [ ! -f /data/misc/lspd_ng/manager.apk ]; then
+  mkdir -p /data/misc/lspd_ng
+  cp -f "$MODDIR/manager.apk" /data/misc/lspd_ng/manager.apk
+  chmod 0755 /data/misc/lspd_ng
+  chmod 0644 /data/misc/lspd_ng/manager.apk
+  chcon -R u:object_r:lsposed_file:s0 /data/misc/lspd_ng 2>/dev/null || true
+fi
+
 # Watchdog: if lspd was not already started in post-fs-data, start it now.
 if ! pidof lspd >/dev/null 2>&1; then
   "$MODDIR/lspd" \
@@ -12,23 +21,11 @@ if ! pidof lspd >/dev/null 2>&1; then
     --force >/data/adb/lspd/log/lspd_ng.log 2>&1 &
 fi
 
-# Post a lightweight persistent status-bar notification after boot completes
-# (tap to jump to KernelSU/APatch Manager -> LSPosed-NG WebUI).
+# Re-scan modules once boot completes so IncrementalFS (/data/incremental) APKs are indexed
 (
   while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 2
   done
   sleep 2
-  # Re-scan modules once IncrementalFS (/data/incremental) is mounted so incfs APKs are indexed
   "$MODDIR/lspctl" module rescan >/dev/null 2>&1 || true
-
-  if [ ! -f /data/adb/lspd/disable_status_notification ]; then
-    RSS_KB=$(grep -m1 '^VmRSS:' "/proc/$(pidof lspd)/status" 2>/dev/null | awk '{print $2}')
-    RSS_MB=$(awk -v kb="${RSS_KB:-0}" 'BEGIN { printf "%.1f", kb/1024 }')
-    cmd notification post -t "LSPosed-NG 已激活" \
-      -S bigtext \
-      lspng_status "Rust lspd 运行中 (${RSS_MB} MB) · API 82/100/101/102 · 请在 Root 管理器中打开 WebUI" >/dev/null 2>&1 || \
-    cmd notification post -t "LSPosed-NG 已激活" \
-      lspng_status "Rust lspd 运行中 (${RSS_MB} MB) · API 82/100/101/102" >/dev/null 2>&1 || true
-  fi
 ) &

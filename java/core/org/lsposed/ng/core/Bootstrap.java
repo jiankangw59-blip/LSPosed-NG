@@ -2,54 +2,57 @@ package org.lsposed.ng.core;
 
 import android.app.AppComponentFactory;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.util.Log;
 import dalvik.system.InMemoryDexClassLoader;
 import dalvik.system.PathClassLoader;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
+import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * Minimal core bootstrapper (`framework-core.dex`).
  *
  * Two-phase architecture (zero GC-flip deadlock on Android 15/16/17):
  *   Phase 1 (`arm`, inside Zygote postServerSpecialize / postAppSpecialize):
- *     Installs ONLY a single lightweight BOOTCLASSPATH hook (`RuntimeInit.findStaticMain`
+ *     Installs ONLY lightweight BOOTCLASSPATH hooks (`RuntimeInit.findStaticMain`
  *     for system_server, or `ActivityThread.handleBindApplication` + `LoadedApk` for apps).
- *     Performs ZERO module/prefs Java allocations while ART HeapTaskDaemon is stopped!
  *   Phase 2 (`ensureModulesLoaded` -> `nativeConsumePayload` -> `loadPayload`):
- *     Runs AFTER ART GC daemons, Binder, `services.jar` (system_server), and `ActivityThread`
- *     are fully initialized; parses modules & preloaded prefs, mounts ONLY required API layers
- *     (82 / 100 / 101-102) in isolated child ClassLoaders, and dispatches lifecycle callbacks.
+ *     Runs AFTER ART GC daemons, Binder, `services.jar`, and `ActivityThread` are alive.
  */
 public final class Bootstrap {
     public static final int FLAG_NEED_API_82 = 1 << 0;
     public static final int FLAG_NEED_API_102 = 1 << 1;
     public static final int FLAG_HOOK_DEBUG = 1 << 2;
     public static final int FLAG_VERBOSE_LOG = 1 << 3;
+    public static final int FLAG_ENABLE_RES_HOOK = 1 << 4;
     public static final int FLAG_NEED_API_100 = 1 << 5;
     public static final int FLAG_IS_SELF_MODULE = 1 << 6;
+    public static final int FLAG_IS_PARASITIC_HOST = 1 << 7;
 
     public static final class ModuleSpec {
         public final String packageName;
         public final String apkPath;
         public final String[] initClasses;
+        public final String nativeLibs;
         public final int apiVersion;
         public final int modFlags;
         public final ByteBuffer[] dexBuffers;
 
-        public ModuleSpec(String packageName, String apkPath, String initList, int packedApiAndFlags, ByteBuffer[] dexBuffers) {
+        public ModuleSpec(String packageName,
+                          String apkPath,
+                          String initList,
+                          String nativeLibs,
+                          int packedApiAndFlags,
+                          ByteBuffer[] dexBuffers) {
             this.packageName = packageName;
             this.apkPath = apkPath;
+            this.nativeLibs = nativeLibs != null ? nativeLibs : "";
             this.apiVersion = packedApiAndFlags & 0xFFFF;
             this.modFlags = (packedApiAndFlags >>> 16) & 0xFFFF;
             this.dexBuffers = dexBuffers;
@@ -93,6 +96,7 @@ public final class Bootstrap {
     private static volatile ClassLoader sCoreClassLoader = null;
     private static volatile String sTargetPackage = "";
     private static volatile boolean sIsSelfModule = false;
+    private static volatile boolean sIsParasiticHost = false;
     private static volatile boolean sModulesLoaded = false;
     private static volatile boolean sFirstPackageDispatched = false;
     private static volatile boolean sSystemServerHooked = false;
@@ -100,10 +104,6 @@ public final class Bootstrap {
 
     private static native void nativeConsumePayload(ClassLoader coreClassLoader);
 
-    /**
-     * Phase 1: Lightweight arming inside Zygote postServerSpecialize / postAppSpecialize.
-     * Does ZERO module/pref parsing so ART GC flip never triggers before HeapTaskDaemon starts.
-     */
     public static void arm(ClassLoader coreClassLoader,
                            int apiFlags,
                            boolean isSystemServer,
@@ -112,11 +112,15 @@ public final class Bootstrap {
         sCoreClassLoader = coreClassLoader;
         sTargetPackage = packageName != null ? packageName : "";
         sIsSelfModule = (apiFlags & FLAG_IS_SELF_MODULE) != 0;
-        IpcBridge.setProcessName(processName);
+        sIsParasiticHost = (apiFlags & FLAG_IS_PARASITIC_HOST) != 0;
+        IpcBridge.setProcessInfo(processName, isSystemServer);
         HookBridge.setHookDebug((apiFlags & FLAG_HOOK_DEBUG) != 0);
 
         if (sIsSelfModule) {
             SelfXposedService.installContextModeHook();
+        }
+        if (sIsParasiticHost) {
+            ParasiticClientHooker.arm();
         }
         if (isSystemServer) {
             installSystemServerEntryHook();
@@ -125,9 +129,6 @@ public final class Bootstrap {
         }
     }
 
-    /**
-     * Phase 2: Invoked by `nativeConsumePayload` after ART daemons & runtime are fully alive.
-     */
     public static void loadPayload(ClassLoader coreClassLoader,
                                    ByteBuffer api82Dex,
                                    ByteBuffer api100Dex,
@@ -139,6 +140,7 @@ public final class Bootstrap {
                                    String[] modPkgs,
                                    String[] modApks,
                                    String[] modInits,
+                                   String[] modNatives,
                                    int[] modApis,
                                    ByteBuffer[][] modDexBuffers,
                                    String[][] modPrefGroups,
@@ -153,12 +155,25 @@ public final class Bootstrap {
                     && i < modPrefGroups.length && i < modPrefContents.length) {
                 RemotePreferences.registerPreloaded(modPkgs[i], modPrefGroups[i], modPrefContents[i]);
             }
+            String nativeLibs = (modNatives != null && i < modNatives.length) ? modNatives[i] : "";
             ModuleSpec spec = new ModuleSpec(
                     modPkgs[i],
                     modApks[i],
                     modInits[i],
+                    nativeLibs,
                     modApis[i],
                     modDexBuffers != null && i < modDexBuffers.length ? modDexBuffers[i] : null);
+
+            // Load libxposed `META-INF/xposed/native_init.list` libraries (e.g. libaf_amap_transit.so)
+            if (!spec.nativeLibs.isEmpty()) {
+                try {
+                    HookBridge.nativeLoadNativeInit(spec.apkPath, spec.nativeLibs);
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(5, "LSPosed-NG",
+                            "nativeLoadNativeInit failed for " + spec.packageName + ": " + t);
+                }
+            }
+
             if (spec.initClasses.length == 0) continue;
             if (spec.apiVersion >= 101) {
                 api102Modules.add(spec);
@@ -170,8 +185,8 @@ public final class Bootstrap {
         }
 
         // Mount shared Legacy API 82 base layer (de.robv.android.xposed.* — zero class collisions
-        // with io.github.libxposed.api.*) so hybrid API 100/101/102 modules (me.feimeng.vip, ShortX,
-        // YukiHookAPI) can ALSO call XposedBridge / XposedHelpers identically to LSPosed v2.2.2!
+        // with io.github.libxposed.api.*) so hybrid API 100/101/102 modules can call XposedBridge /
+        // XposedHelpers identically to official LSPosed v2.2.2!
         ClassLoader sharedBaseCl = coreClassLoader;
         if (api82Dex != null) {
             ClassLoader cl82 = new InMemoryDexClassLoader(api82Dex, coreClassLoader);
@@ -206,12 +221,14 @@ public final class Bootstrap {
             }
         }
 
-        IpcBridge.sendLog(4, "LSPosed-NG",
-                "Modules loaded in " + processName
-                        + " (bridges=" + ACTIVE_BRIDGES.size()
-                        + ", api102=" + api102Modules.size()
-                        + ", api100=" + api100Modules.size()
-                        + ", api82=" + api82Modules.size() + ")");
+        if (!ACTIVE_BRIDGES.isEmpty()) {
+            IpcBridge.sendLog(4, "LSPosed-NG",
+                    "Modules loaded in " + processName
+                            + " (bridges=" + ACTIVE_BRIDGES.size()
+                            + ", api102=" + api102Modules.size()
+                            + ", api100=" + api100Modules.size()
+                            + ", api82=" + api82Modules.size() + ")");
+        }
     }
 
     private static void ensureModulesLoaded() {
@@ -232,11 +249,26 @@ public final class Bootstrap {
     }
 
     /**
-     * Creates an anonymous InMemoryDexClassLoader for a module with full native library search path
-     * covering both extracted (`<apkDir>/lib/arm64`) and uncompressed in-APK (`<apk>!/lib/arm64-v8a`) libs.
+     * Creates a module ClassLoader matching official LSPosed's `LspModuleClassLoader`:
+     *   1. Prefers `PathClassLoader(apkPath, libPath, parent)` whenever `apkPath` is readable,
+     *      preserving real `base.apk` path (required by native anti-tamper libs like `libfreemoe-sec.so`
+     *      and `libastraflow_verify.so`) AND full `ClassLoader.getResource()` / `getResourceAsStream()` support!
+     *   2. Falls back to `InMemoryDexClassLoader` only if `apkPath` is unreadable.
      */
     public static ClassLoader createModuleClassLoader(ByteBuffer[] dexBuffers, String apkPath, ClassLoader parent) {
         String libPath = buildNativeLibraryPath(apkPath);
+        if (apkPath != null && !apkPath.isEmpty()) {
+            File apkFile = new File(apkPath);
+            if (apkFile.isFile() && apkFile.canRead()) {
+                try {
+                    ClassLoader pcl = new PathClassLoader(apkPath, libPath, parent);
+                    HookBridge.trustClassLoader(pcl);
+                    return pcl;
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(5, "LSPosed-NG", "PathClassLoader fallback for " + apkPath + ": " + t);
+                }
+            }
+        }
         if (dexBuffers != null && dexBuffers.length > 0) {
             List<ByteBuffer> valid = new ArrayList<>();
             for (ByteBuffer b : dexBuffers) {
@@ -248,41 +280,52 @@ public final class Bootstrap {
                 return cl;
             }
         }
-        if (apkPath != null && !apkPath.isEmpty()) {
-            try (ZipFile zf = new ZipFile(apkPath)) {
-                List<String> dexNames = new ArrayList<>();
-                Enumeration<? extends ZipEntry> entries = zf.entries();
-                while (entries.hasMoreElements()) {
-                    ZipEntry e = entries.nextElement();
-                    String name = e.getName();
-                    if (!e.isDirectory() && name.startsWith("classes") && name.endsWith(".dex") && !name.contains("/")) {
-                        dexNames.add(name);
-                    }
-                }
-                Collections.sort(dexNames);
-                if (!dexNames.isEmpty()) {
-                    ByteBuffer[] bufs = new ByteBuffer[dexNames.size()];
-                    byte[] tmp = new byte[32768];
-                    for (int i = 0; i < dexNames.size(); i++) {
-                        ZipEntry e = zf.getEntry(dexNames.get(i));
-                        ByteArrayOutputStream baos = new ByteArrayOutputStream((int) Math.max(4096, e.getSize()));
-                        try (InputStream is = zf.getInputStream(e)) {
-                            int n;
-                            while ((n = is.read(tmp)) > 0) baos.write(tmp, 0, n);
-                        }
-                        bufs[i] = ByteBuffer.wrap(baos.toByteArray());
-                    }
-                    ClassLoader cl = buildInMemoryCl(bufs, libPath, parent);
-                    HookBridge.trustClassLoader(cl);
-                    return cl;
-                }
-            } catch (Throwable t) {
-                IpcBridge.sendLog(5, "LSPosed-NG", "ZipFile in-memory DEX fallback for " + apkPath + ": " + t);
-            }
-        }
         ClassLoader pcl = new PathClassLoader(apkPath != null ? apkPath : "", libPath, parent);
         HookBridge.trustClassLoader(pcl);
         return pcl;
+    }
+
+    /**
+     * Resolve the REAL `ApplicationInfo` of an installed module via `ActivityThread.getPackageManager()`
+     * (preserving real `uid`, `metaData`, `targetSdkVersion`, `splitSourceDirs`, `nativeLibraryDir`).
+     */
+    public static ApplicationInfo resolveModuleApplicationInfo(String modulePackage, String apkPath) {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Method getPm = atCls.getDeclaredMethod("getPackageManager");
+            Object ipm = getPm.invoke(null);
+            if (ipm != null) {
+                int userId = android.os.Process.myUid() / 100000;
+                // Try Android 13+ (long flags) then legacy (int flags)
+                try {
+                    Method m = ipm.getClass().getMethod("getApplicationInfo", String.class, long.class, int.class);
+                    ApplicationInfo ai = (ApplicationInfo) m.invoke(ipm, modulePackage, (long) PackageManager.GET_META_DATA, userId);
+                    if (ai != null) return ai;
+                } catch (NoSuchMethodException ignored) {
+                }
+                try {
+                    Method m = ipm.getClass().getMethod("getApplicationInfo", String.class, int.class, int.class);
+                    ApplicationInfo ai = (ApplicationInfo) m.invoke(ipm, modulePackage, PackageManager.GET_META_DATA, userId);
+                    if (ai != null) return ai;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        ApplicationInfo ai = new ApplicationInfo();
+        ai.packageName = modulePackage;
+        ai.sourceDir = apkPath != null ? apkPath : "";
+        ai.publicSourceDir = ai.sourceDir;
+        ai.dataDir = "/data/user/0/" + modulePackage;
+        ai.deviceProtectedDataDir = "/data/user_de/0/" + modulePackage;
+        ai.enabled = true;
+        if (apkPath != null) {
+            int idx = apkPath.lastIndexOf('/');
+            if (idx > 0) {
+                ai.nativeLibraryDir = apkPath.substring(0, idx) + "/lib/arm64";
+            }
+        }
+        return ai;
     }
 
     private static String buildNativeLibraryPath(String apkPath) {
@@ -317,11 +360,6 @@ public final class Bootstrap {
         }
     }
 
-    /**
-     * In postServerSpecialize, `services.jar` (`com.android.server.SystemServer`) is NOT loaded yet,
-     * and ART GC daemons are NOT running yet. Hook `RuntimeInit.findStaticMain` (in BOOTCLASSPATH),
-     * which fires AFTER `ZygoteInit.nativeZygoteInit()` with `classLoader = systemServerClassLoader`!
-     */
     private static void installSystemServerEntryHook() {
         try {
             Class<?> rtInit = Class.forName("com.android.internal.os.RuntimeInit");
@@ -348,6 +386,10 @@ public final class Bootstrap {
 
     private static void hookStartBootstrapServices(ClassLoader sysCl) {
         try {
+            // Install BridgeHub & ParasiticManagerHost inside system_server
+            BridgeHub.installInSystemServer(sysCl);
+            ParasiticManagerHost.install(sysCl);
+
             Class<?> ss = sysCl.loadClass("com.android.server.SystemServer");
             for (Method m : ss.getDeclaredMethods()) {
                 if ("startBootstrapServices".equals(m.getName())) {
@@ -371,9 +413,11 @@ public final class Bootstrap {
         sSystemServerDispatched = true;
         ClassLoader sysCl = fallback != null ? fallback : Thread.currentThread().getContextClassLoader();
         if (sysCl == null) sysCl = ClassLoader.getSystemClassLoader();
-        IpcBridge.sendLog(4, "LSPosed-NG", "Dispatching onSystemServerStarting to " + ACTIVE_BRIDGES.size() + " bridges");
-        for (ApiLayerBridge b : ACTIVE_BRIDGES) {
-            b.onSystemServerStarting(sysCl);
+        if (!ACTIVE_BRIDGES.isEmpty()) {
+            IpcBridge.sendLog(4, "LSPosed-NG", "Dispatching onSystemServerStarting to " + ACTIVE_BRIDGES.size() + " bridges");
+            for (ApiLayerBridge b : ACTIVE_BRIDGES) {
+                b.onSystemServerStarting(sysCl);
+            }
         }
     }
 

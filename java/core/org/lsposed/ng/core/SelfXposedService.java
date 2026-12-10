@@ -94,12 +94,16 @@ public final class SelfXposedService extends Binder {
             Method onBinder = helperCls.getDeclaredMethod("onBinderReceived", IBinder.class);
             onBinder.setAccessible(true);
 
-            List<String> scope = RemotePreferences.getPreloadedSelfScope(modulePkg);
-            SelfXposedService service = new SelfXposedService(modulePkg, scope);
+            IBinder service = BridgeHub.clientGetSelfService(modulePkg);
+            boolean viaHub = (service != null);
+            if (service == null) {
+                List<String> scope = RemotePreferences.getPreloadedSelfScope(modulePkg);
+                service = new SelfXposedService(modulePkg, scope);
+            }
             sDelivered = true;
             onBinder.invoke(null, service);
             IpcBridge.sendLog(4, "LSPosed-NG",
-                    "Delivered IXposedService to self-module " + modulePkg + " (scope=" + scope.size() + ")");
+                    "Delivered IXposedService to self-module " + modulePkg + " (viaHub=" + viaHub + ")");
         } catch (ClassNotFoundException ignored) {
             // Legacy API 82 module without libxposed:service — MODE_WORLD_READABLE hook suffices.
         } catch (Throwable t) {

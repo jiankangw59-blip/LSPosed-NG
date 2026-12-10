@@ -28,25 +28,12 @@ public final class Api100XposedImpl implements XposedInterface {
 
     public Api100XposedImpl(String modulePackage, String apkPath) {
         this.modulePackage = modulePackage;
-        ApplicationInfo ai = new ApplicationInfo();
-        ai.packageName = modulePackage;
-        ai.sourceDir = apkPath != null ? apkPath : "";
-        ai.publicSourceDir = ai.sourceDir;
-        ai.dataDir = "/data/user/0/" + modulePackage;
-        ai.deviceProtectedDataDir = "/data/user_de/0/" + modulePackage;
-        ai.enabled = true;
-        if (apkPath != null) {
-            int idx = apkPath.lastIndexOf('/');
-            if (idx > 0) {
-                ai.nativeLibraryDir = apkPath.substring(0, idx) + "/lib/arm64";
-            }
-        }
-        this.appInfo = ai;
+        this.appInfo = org.lsposed.ng.core.Bootstrap.resolveModuleApplicationInfo(modulePackage, apkPath);
     }
 
     @Override public String getFrameworkName() { return "LSPosed"; }
-    @Override public String getFrameworkVersion() { return "2.2.2-ng"; }
-    @Override public long getFrameworkVersionCode() { return 8000L; }
+    @Override public String getFrameworkVersion() { return "2.2.2"; }
+    @Override public long getFrameworkVersionCode() { return 7962L; }
     @Override public long getFrameworkProperties() { return PROP_CAP_SYSTEM | PROP_CAP_REMOTE | PROP_RT_API_PROTECTION; }
 
     @Override
@@ -189,7 +176,11 @@ public final class Api100XposedImpl implements XposedInterface {
     @Override
     public Object invokeSpecial(Method method, Object thisObject, Object... args)
             throws InvocationTargetException, IllegalArgumentException, IllegalAccessException {
-        return invokeOrigin(method, thisObject, args);
+        try {
+            return HookBridge.invokeSpecial(method, thisObject, args);
+        } catch (Throwable t) {
+            throw new InvocationTargetException(t);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -198,7 +189,7 @@ public final class Api100XposedImpl implements XposedInterface {
             throws InvocationTargetException, IllegalArgumentException, IllegalAccessException, InstantiationException {
         T inst = (T) HookBridge.allocateObject(constructor.getDeclaringClass());
         try {
-            HookBridge.invokeOriginal(constructor, inst, args);
+            HookBridge.invokeConstructor(constructor, inst, args);
             return inst;
         } catch (Throwable t) {
             throw new InvocationTargetException(t);
@@ -211,7 +202,7 @@ public final class Api100XposedImpl implements XposedInterface {
             throws InvocationTargetException, IllegalArgumentException, IllegalAccessException, InstantiationException {
         U inst = (U) HookBridge.allocateObject(subClass);
         try {
-            HookBridge.invokeOriginal(constructor, inst, args);
+            HookBridge.invokeConstructor(constructor, inst, args);
             return inst;
         } catch (Throwable t) {
             throw new InvocationTargetException(t);
@@ -230,7 +221,7 @@ public final class Api100XposedImpl implements XposedInterface {
     }
 
     @Override public ApplicationInfo getApplicationInfo() { return appInfo; }
-    @Override public SharedPreferences getRemotePreferences(String group) { return new RemotePreferences(modulePackage, group != null ? group : "default"); }
+    @Override public SharedPreferences getRemotePreferences(String group) { return RemotePreferences.get(modulePackage, group != null ? group : "default"); }
     @Override public String[] listRemoteFiles() { return IpcBridge.listRemoteFiles(modulePackage); }
     @Override public ParcelFileDescriptor openRemoteFile(String name) throws FileNotFoundException { return IpcBridge.openRemoteFile(modulePackage, name); }
 }

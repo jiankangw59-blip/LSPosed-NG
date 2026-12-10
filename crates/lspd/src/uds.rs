@@ -259,14 +259,33 @@ mod unix_impl {
                     }
                 }
                 OpCode::RemotePrefsGet => {
-                    // JSON: {"module_pkg":"...","group":"..."}
+                    // JSON: {"module_pkg":"...","group":"...","user_id":0}
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
                         let module_pkg = v["module_pkg"].as_str().unwrap_or("");
                         let group = v["group"].as_str().unwrap_or("default");
-                        let user_id = (cred.uid / 100_000) as i32;
+                        let user_id = v["user_id"]
+                            .as_i64()
+                            .map(|u| u as i32)
+                            .unwrap_or_else(|| (cred.uid / 100_000) as i32);
                         let body = state.handle_remote_prefs(module_pkg, user_id, group);
                         let _ = send_frame(fd, OpCode::CtlResponse, &body, &[]);
                     }
+                }
+                OpCode::RemotePrefsSet => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    let body = state.handle_remote_prefs_set(&payload);
+                    let _ = send_frame(fd, OpCode::CtlResponse, &body, &[]);
+                }
+                OpCode::RemotePrefsDelete => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    let body = state.handle_remote_prefs_delete(&payload);
+                    let _ = send_frame(fd, OpCode::CtlResponse, &body, &[]);
                 }
                 OpCode::RemoteFileList => {
                     let module_pkg = String::from_utf8_lossy(&payload);
@@ -302,6 +321,94 @@ mod unix_impl {
                             }
                         }
                     }
+                }
+                OpCode::RemoteFileOpenRw => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                        let module_pkg = v["module_pkg"].as_str().unwrap_or("");
+                        let name = v["name"].as_str().unwrap_or("");
+                        if name.contains('/') || name.contains("..") || name.is_empty() {
+                            let _ = send_frame(fd, OpCode::Error, b"invalid file name", &[]);
+                        } else {
+                            let path = state.remote_files_dir(module_pkg).join(name);
+                            match std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .open(&path)
+                            {
+                                Ok(file) => {
+                                    let _ = send_frame(
+                                        fd,
+                                        OpCode::CtlResponse,
+                                        b"ok",
+                                        &[file.as_raw_fd()],
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = send_frame(
+                                        fd,
+                                        OpCode::Error,
+                                        e.to_string().as_bytes(),
+                                        &[],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                OpCode::RemoteFileDelete => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                        let module_pkg = v["module_pkg"].as_str().unwrap_or("");
+                        let name = v["name"].as_str().unwrap_or("");
+                        let ok = state.delete_remote_file(module_pkg, name);
+                        let body = if ok { b"{\"ok\":true}" } else { b"{\"ok\":false}" };
+                        let _ = send_frame(fd, OpCode::CtlResponse, body, &[]);
+                    }
+                }
+                OpCode::LogsOpenFd => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    let verbose = serde_json::from_slice::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|v| v["verbose"].as_bool())
+                        .unwrap_or(false);
+                    let path = state.log_file_path(verbose);
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .open(&path)
+                    {
+                        Ok(file) => {
+                            let _ = send_frame(
+                                fd,
+                                OpCode::CtlResponse,
+                                b"ok",
+                                &[file.as_raw_fd()],
+                            );
+                        }
+                        Err(e) => {
+                            let _ = send_frame(fd, OpCode::Error, e.to_string().as_bytes(), &[]);
+                        }
+                    }
+                }
+                OpCode::ManagerOp => {
+                    if cred.uid != 0 {
+                        let _ = send_frame(fd, OpCode::Error, b"permission denied", &[]);
+                        break;
+                    }
+                    let body = state.handle_manager_op(&payload);
+                    let _ = send_frame(fd, OpCode::CtlResponse, &body, &[]);
                 }
                 OpCode::CtlRequest => {
                     if cred.uid != 0 {

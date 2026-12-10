@@ -1,5 +1,4 @@
-// C++ ART Hook Engine & JNI Bridge (`liblspd_bridge.so`).
-// Loaded purely from anonymous memfd ONLY inside scoped processes.
+// C++ ART Hook Engine, Native Module Loader & JNI Bridge (`liblspd_bridge.so`).
 // Reuses upstream LSPlant + Dobby (static) with -fno-exceptions -fno-rtti.
 
 #include "elf_resolver.h"
@@ -10,6 +9,8 @@
 #include <dobby.h>
 #include <lsplant.hpp>
 
+#include <android/dlext.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -25,6 +26,10 @@ namespace {
 lspn::ElfResolver g_art_resolver;
 bool g_lsplant_ready = false;
 
+// Persistent root-authenticated UDS FD handed to system_server by Zygisk companion.
+int g_daemon_fd = -1;
+pthread_mutex_t g_daemon_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 struct SavedBootstrapPayload {
     uint8_t *buf = nullptr;
     uint32_t len = 0;
@@ -37,11 +42,150 @@ struct SavedBootstrapPayload {
 SavedBootstrapPayload g_saved_payload;
 pthread_mutex_t g_saved_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// ---------- libxposed Native API (`META-INF/xposed/native_init.list`) ----------
+
+using HookFunType = int (*)(void *func, void *replace, void **backup);
+using UnhookFunType = int (*)(void *func);
+using NativeOnModuleLoaded = void (*)(const char *name, void *handle);
+
+struct NativeAPIEntries {
+    uint32_t version;
+    HookFunType hook_func;
+    UnhookFunType unhook_func;
+};
+
+using NativeInitFn = NativeOnModuleLoaded (*)(const NativeAPIEntries *entries);
+
+constexpr size_t MAX_NATIVE_CALLBACKS = 64;
+NativeOnModuleLoaded g_native_callbacks[MAX_NATIVE_CALLBACKS] = {};
+size_t g_native_callback_count = 0;
+pthread_mutex_t g_native_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
+bool g_dlopen_hooked = false;
+
+void *(*g_orig_dlopen)(const char *filename, int flag) = nullptr;
+void *(*g_orig_android_dlopen_ext)(const char *filename, int flag, const android_dlextinfo *extinfo) = nullptr;
+
+void notify_native_module_loaded(const char *name, void *handle) {
+    if (!name || !handle) return;
+    NativeOnModuleLoaded snapshot[MAX_NATIVE_CALLBACKS];
+    size_t count = 0;
+    pthread_mutex_lock(&g_native_cb_mutex);
+    count = g_native_callback_count;
+    for (size_t i = 0; i < count; ++i) {
+        snapshot[i] = g_native_callbacks[i];
+    }
+    pthread_mutex_unlock(&g_native_cb_mutex);
+
+    for (size_t i = 0; i < count; ++i) {
+        if (snapshot[i]) {
+            snapshot[i](name, handle);
+        }
+    }
+}
+
+void *hooked_dlopen(const char *filename, int flag) {
+    void *handle = g_orig_dlopen ? g_orig_dlopen(filename, flag) : nullptr;
+    if (handle && filename) {
+        notify_native_module_loaded(filename, handle);
+    }
+    return handle;
+}
+
+void *hooked_android_dlopen_ext(const char *filename, int flag, const android_dlextinfo *extinfo) {
+    void *handle = g_orig_android_dlopen_ext ? g_orig_android_dlopen_ext(filename, flag, extinfo) : nullptr;
+    if (handle && filename) {
+        notify_native_module_loaded(filename, handle);
+    }
+    return handle;
+}
+
+void ensure_dlopen_hooked() {
+    if (g_dlopen_hooked) return;
+    g_dlopen_hooked = true;
+    void *sym_dlopen = dlsym(RTLD_DEFAULT, "dlopen");
+    if (sym_dlopen) {
+        DobbyHook(sym_dlopen, reinterpret_cast<void *>(hooked_dlopen),
+                  reinterpret_cast<void **>(&g_orig_dlopen));
+    }
+    void *sym_ext = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+    if (sym_ext) {
+        DobbyHook(sym_ext, reinterpret_cast<void *>(hooked_android_dlopen_ext),
+                  reinterpret_cast<void **>(&g_orig_android_dlopen_ext));
+    }
+}
+
+int native_api_hook_func(void *func, void *replace, void **backup) {
+    if (!func || !replace) return -1;
+    return DobbyHook(func, replace, backup);
+}
+
+int native_api_unhook_func(void *func) {
+    if (!func) return -1;
+    return DobbyDestroy(func);
+}
+
+void load_single_native_module(const char *apk_path, const char *lib_name) {
+    if (!lib_name || lib_name[0] == '\0') return;
+    char candidate[1024];
+    void *handle = nullptr;
+
+    // 1. Try extracted `<apkDir>/lib/arm64/<lib_name>`
+    if (apk_path && apk_path[0] != '\0') {
+        const char *slash = strrchr(apk_path, '/');
+        if (slash && slash > apk_path) {
+            size_t dir_len = static_cast<size_t>(slash - apk_path);
+            if (dir_len + strlen(lib_name) + 32 < sizeof(candidate)) {
+                memcpy(candidate, apk_path, dir_len);
+                snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/lib/arm64/%s", lib_name);
+                handle = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
+                if (!handle) {
+                    snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/lib/arm64-v8a/%s", lib_name);
+                    handle = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
+                }
+            }
+        }
+        // 2. Try uncompressed in-APK `<apkPath>!/lib/arm64-v8a/<lib_name>`
+        if (!handle && strlen(apk_path) + strlen(lib_name) + 32 < sizeof(candidate)) {
+            snprintf(candidate, sizeof(candidate), "%s!/lib/arm64-v8a/%s", apk_path, lib_name);
+            handle = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
+        }
+    }
+    // 3. Fallback: bare library name
+    if (!handle) {
+        handle = dlopen(lib_name, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!handle) {
+        LOGW("native_init: failed to dlopen %s (%s)", lib_name, dlerror() ? dlerror() : "unknown");
+        return;
+    }
+
+    auto init_fn = reinterpret_cast<NativeInitFn>(dlsym(handle, "native_init"));
+    if (!init_fn) {
+        LOGW("native_init: symbol native_init not found in %s", lib_name);
+        return;
+    }
+
+    static const NativeAPIEntries entries = {
+        .version = 1,
+        .hook_func = native_api_hook_func,
+        .unhook_func = native_api_unhook_func,
+    };
+    NativeOnModuleLoaded cb = init_fn(&entries);
+    if (cb) {
+        pthread_mutex_lock(&g_native_cb_mutex);
+        ensure_dlopen_hooked();
+        if (g_native_callback_count < MAX_NATIVE_CALLBACKS) {
+            g_native_callbacks[g_native_callback_count++] = cb;
+        }
+        pthread_mutex_unlock(&g_native_cb_mutex);
+    }
+    LOGI("native_init: initialized %s (cb=%p)", lib_name, reinterpret_cast<void *>(cb));
+}
+
 // Convert arbitrary standard UTF-8 bytes (including 4-byte emoji / surrogate pairs)
 // into a Java String via UTF-16 `NewString`, avoiding ART CheckJNI `NewStringUTF` aborts.
 jstring utf8_to_jstring(JNIEnv *env, const uint8_t *data, uint32_t len) {
     if (!data || len == 0) return env->NewString(nullptr, 0);
-    // Worst case: 1 UTF-16 code unit per UTF-8 byte (for 4-byte UTF-8 -> 2 code units <= 4)
     jchar *u16 = static_cast<jchar *>(malloc(sizeof(jchar) * (static_cast<size_t>(len) + 1)));
     if (!u16) return env->NewString(nullptr, 0);
     jsize out = 0;
@@ -80,7 +224,6 @@ jstring utf8_to_jstring(JNIEnv *env, const uint8_t *data, uint32_t len) {
     return s;
 }
 
-// Copy raw DEX bytes into an anonymous private mmap (safe for the lifetime of the InMemoryDexClassLoader).
 jobject bytes_to_direct_byte_buffer(JNIEnv *env, const uint8_t *data, uint32_t len) {
     if (!data || len == 0) return nullptr;
     void *mem = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -90,8 +233,6 @@ jobject bytes_to_direct_byte_buffer(JNIEnv *env, const uint8_t *data, uint32_t l
     return env->NewDirectByteBuffer(mem, static_cast<jlong>(len));
 }
 
-// Mark all DexFile cookies inside an InMemoryDexClassLoader as trusted via LSPlant
-// so our framework classes can access hidden Android APIs on Android 9~17.
 void make_classloader_trusted(JNIEnv *env, jobject class_loader) {
     if (!class_loader || !g_lsplant_ready) return;
     jclass base_dex_cl = env->FindClass("dalvik/system/BaseDexClassLoader");
@@ -141,6 +282,70 @@ void make_classloader_trusted(JNIEnv *env, jobject class_loader) {
         env->DeleteLocalRef(elem);
     }
     env->ExceptionClear();
+}
+
+// ---------- Full JNI unboxing / boxing helpers for CallNonvirtual*MethodA ----------
+
+bool unbox_arg(JNIEnv *env, char type_code, jobject boxed, jvalue *out) {
+    memset(out, 0, sizeof(*out));
+    if (type_code == 'L' || type_code == '[') {
+        out->l = boxed;
+        return true;
+    }
+    if (!boxed) return true;
+    switch (type_code) {
+        case 'Z': {
+            jclass c = env->FindClass("java/lang/Boolean");
+            jmethodID m = env->GetMethodID(c, "booleanValue", "()Z");
+            out->z = env->CallBooleanMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'B': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "byteValue", "()B");
+            out->b = env->CallByteMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'C': {
+            jclass c = env->FindClass("java/lang/Character");
+            jmethodID m = env->GetMethodID(c, "charValue", "()C");
+            out->c = env->CallCharMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'S': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "shortValue", "()S");
+            out->s = env->CallShortMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'I': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "intValue", "()I");
+            out->i = env->CallIntMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'J': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "longValue", "()J");
+            out->j = env->CallLongMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'F': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "floatValue", "()F");
+            out->f = env->CallFloatMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        case 'D': {
+            jclass c = env->FindClass("java/lang/Number");
+            jmethodID m = env->GetMethodID(c, "doubleValue", "()D");
+            out->d = env->CallDoubleMethod(boxed, m);
+            return !env->ExceptionCheck();
+        }
+        default:
+            out->l = boxed;
+            return true;
+    }
 }
 
 // ---------- JNI Native Methods for `org.lsposed.ng.core.HookBridge` ----------
@@ -209,26 +414,221 @@ jobject JNICALL native_find_class_initializer(JNIEnv *env, jclass, jclass clazz)
     return env->ToReflectedMethod(clazz, clinit, JNI_TRUE);
 }
 
-jobject JNICALL native_invoke_special(JNIEnv *env,
-                                      jclass,
-                                      jobject method_obj,
-                                      jclass declaring_class,
-                                      jobject receiver,
-                                      jobjectArray args) {
-    // Fallback reflective invocation via JNI CallNonvirtualObjectMethodA for invokeSpecial semantics.
-    if (!method_obj || !declaring_class || !receiver) return nullptr;
-    jmethodID mid = env->FromReflectedMethod(method_obj);
+// Full non-virtual invocation for BOTH Method (`invokeSpecial`) and Constructor (`<init>`).
+// `shorty`: return type char ('V','Z','B','C','S','I','J','F','D','L') followed by one char per param.
+jobject JNICALL native_invoke_nonvirtual(JNIEnv *env,
+                                         jclass,
+                                         jobject executable_obj,
+                                         jclass declaring_class,
+                                         jobject receiver,
+                                         jstring jshorty,
+                                         jobjectArray args) {
+    if (!executable_obj || !declaring_class || !receiver || !jshorty) return nullptr;
+    jmethodID mid = env->FromReflectedMethod(executable_obj);
     if (!mid) return nullptr;
-    // Non-primitive general path handled cleanly in Java Invoker; native hook handles zero-arg fast path.
-    if (!args || env->GetArrayLength(args) == 0) {
-        return env->CallNonvirtualObjectMethod(receiver, declaring_class, mid);
+
+    const char *shorty = env->GetStringUTFChars(jshorty, nullptr);
+    if (!shorty || shorty[0] == '\0') {
+        if (shorty) env->ReleaseStringUTFChars(jshorty, shorty);
+        return nullptr;
     }
-    return nullptr;
+    char ret_code = shorty[0];
+    size_t param_count = strlen(shorty) - 1;
+    jvalue *jargs = param_count > 0 ? static_cast<jvalue *>(calloc(param_count, sizeof(jvalue))) : nullptr;
+    jsize provided = args ? env->GetArrayLength(args) : 0;
+
+    bool ok = true;
+    for (size_t i = 0; i < param_count; ++i) {
+        jobject elem = (static_cast<jsize>(i) < provided) ? env->GetObjectArrayElement(args, static_cast<jsize>(i)) : nullptr;
+        ok = unbox_arg(env, shorty[i + 1], elem, &jargs[i]);
+        if (shorty[i + 1] != 'L' && shorty[i + 1] != '[' && elem) {
+            env->DeleteLocalRef(elem);
+        }
+        if (!ok) break;
+    }
+    env->ReleaseStringUTFChars(jshorty, shorty);
+
+    if (!ok) {
+        free(jargs);
+        return nullptr;
+    }
+
+    jobject result = nullptr;
+    switch (ret_code) {
+        case 'V':
+            env->CallNonvirtualVoidMethodA(receiver, declaring_class, mid, jargs);
+            break;
+        case 'Z': {
+            jboolean v = env->CallNonvirtualBooleanMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Boolean");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(Z)Ljava/lang/Boolean;"), v);
+            }
+            break;
+        }
+        case 'B': {
+            jbyte v = env->CallNonvirtualByteMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Byte");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(B)Ljava/lang/Byte;"), v);
+            }
+            break;
+        }
+        case 'C': {
+            jchar v = env->CallNonvirtualCharMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Character");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(C)Ljava/lang/Character;"), v);
+            }
+            break;
+        }
+        case 'S': {
+            jshort v = env->CallNonvirtualShortMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Short");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(S)Ljava/lang/Short;"), v);
+            }
+            break;
+        }
+        case 'I': {
+            jint v = env->CallNonvirtualIntMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Integer");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(I)Ljava/lang/Integer;"), v);
+            }
+            break;
+        }
+        case 'J': {
+            jlong v = env->CallNonvirtualLongMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Long");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(J)Ljava/lang/Long;"), v);
+            }
+            break;
+        }
+        case 'F': {
+            jfloat v = env->CallNonvirtualFloatMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Float");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(F)Ljava/lang/Float;"), v);
+            }
+            break;
+        }
+        case 'D': {
+            jdouble v = env->CallNonvirtualDoubleMethodA(receiver, declaring_class, mid, jargs);
+            if (!env->ExceptionCheck()) {
+                jclass c = env->FindClass("java/lang/Double");
+                result = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(D)Ljava/lang/Double;"), v);
+            }
+            break;
+        }
+        default:
+            result = env->CallNonvirtualObjectMethodA(receiver, declaring_class, mid, jargs);
+            break;
+    }
+
+    free(jargs);
+    return result;
+}
+
+void JNICALL native_load_native_init(JNIEnv *env, jclass, jstring japk_path, jstring jnative_libs) {
+    if (!jnative_libs) return;
+    const char *apk_path = japk_path ? env->GetStringUTFChars(japk_path, nullptr) : "";
+    const char *libs_raw = env->GetStringUTFChars(jnative_libs, nullptr);
+    if (libs_raw && libs_raw[0] != '\0') {
+        char *copy = strdup(libs_raw);
+        if (copy) {
+            char *saveptr = nullptr;
+            char *line = strtok_r(copy, "\r\n", &saveptr);
+            while (line) {
+                while (*line == ' ' || *line == '\t') ++line;
+                if (*line != '\0' && *line != '#') {
+                    load_single_native_module(apk_path, line);
+                }
+                line = strtok_r(nullptr, "\r\n", &saveptr);
+            }
+            free(copy);
+        }
+    }
+    if (japk_path) env->ReleaseStringUTFChars(japk_path, apk_path);
+    env->ReleaseStringUTFChars(jnative_libs, libs_raw);
+}
+
+// ---------- Persistent UDS RPC helpers (works seamlessly in system_server via handed-off FD!) ----------
+
+int daemon_rpc_locked(uint16_t opcode,
+                      const void *req_data,
+                      uint32_t req_len,
+                      bool expect_reply,
+                      uint8_t **out_rep,
+                      uint32_t *out_rep_len,
+                      int *out_fd) {
+    if (out_rep) *out_rep = nullptr;
+    if (out_rep_len) *out_rep_len = 0;
+    if (out_fd) *out_fd = -1;
+
+    int fd = g_daemon_fd;
+    bool owned = false;
+    if (fd < 0) {
+        fd = lspn_uds_connect(LSPN_DEFAULT_SOCKET);
+        if (fd < 0) return -1;
+        owned = true;
+    }
+
+    if (lspn_send_frame(fd, opcode, req_data, req_len, nullptr, 0) != 0) {
+        if (!owned && fd == g_daemon_fd) {
+            close(g_daemon_fd);
+            g_daemon_fd = -1;
+        } else if (owned) {
+            close(fd);
+        }
+        return -2;
+    }
+
+    int rc = 0;
+    if (expect_reply) {
+        LspnFrameHeader hdr;
+        uint8_t *rep = nullptr;
+        int fds[4] = {-1, -1, -1, -1};
+        uint32_t fd_count = 0;
+        if (lspn_recv_frame(fd, &hdr, &rep, fds, 4, &fd_count) == 0) {
+            if (out_fd && fd_count >= 1) {
+                *out_fd = fds[0];
+                for (uint32_t i = 1; i < fd_count; ++i) close(fds[i]);
+            } else {
+                lspn_close_fds(fds, fd_count);
+            }
+            if (out_rep && out_rep_len) {
+                *out_rep = rep;
+                *out_rep_len = hdr.payload_len;
+            } else {
+                free(rep);
+            }
+        } else {
+            rc = -3;
+            if (!owned && fd == g_daemon_fd) {
+                close(g_daemon_fd);
+                g_daemon_fd = -1;
+            }
+        }
+    }
+
+    if (owned) close(fd);
+    return rc;
 }
 
 // ---------- JNI Native Methods for `org.lsposed.ng.core.IpcBridge` ----------
 
 void JNICALL native_send_log(JNIEnv *env, jclass, jint level, jstring jtag, jstring jmsg) {
+    // Only send over UDS when we actually have a daemon connection (system_server / root);
+    // sandboxed apps log to logcat which Rust lspd's logcat collector captures persistently!
+    pthread_mutex_lock(&g_daemon_mutex);
+    bool has_fd = (g_daemon_fd >= 0);
+    if (!has_fd) {
+        pthread_mutex_unlock(&g_daemon_mutex);
+        return;
+    }
+
     const char *tag = jtag ? env->GetStringUTFChars(jtag, nullptr) : "Xposed";
     const char *msg = jmsg ? env->GetStringUTFChars(jmsg, nullptr) : "";
     size_t tag_len = strlen(tag);
@@ -243,14 +643,10 @@ void JNICALL native_send_log(JNIEnv *env, jclass, jint level, jstring jtag, jstr
         buf[2] = static_cast<uint8_t>((tag_len >> 8) & 0xFF);
         memcpy(buf + 3, tag, tag_len);
         memcpy(buf + 3 + tag_len, msg, msg_len);
-
-        int fd = lspn_uds_connect(LSPN_DEFAULT_SOCKET);
-        if (fd >= 0) {
-            lspn_send_frame(fd, LSPN_OP_MODULE_LOG, buf, total, nullptr, 0);
-            close(fd);
-        }
+        daemon_rpc_locked(LSPN_OP_MODULE_LOG, buf, total, false, nullptr, nullptr, nullptr);
         free(buf);
     }
+    pthread_mutex_unlock(&g_daemon_mutex);
 
     if (jtag) env->ReleaseStringUTFChars(jtag, tag);
     if (jmsg) env->ReleaseStringUTFChars(jmsg, msg);
@@ -258,61 +654,42 @@ void JNICALL native_send_log(JNIEnv *env, jclass, jint level, jstring jtag, jstr
 
 jstring JNICALL native_ipc_json_query(JNIEnv *env, jclass, jint opcode, jstring jpayload) {
     const char *payload = jpayload ? env->GetStringUTFChars(jpayload, nullptr) : "";
-    int fd = lspn_uds_connect(LSPN_DEFAULT_SOCKET);
-    jstring result = nullptr;
-    if (fd >= 0) {
-        if (lspn_send_frame(fd,
-                            static_cast<uint16_t>(opcode),
-                            payload,
-                            static_cast<uint32_t>(strlen(payload)),
-                            nullptr,
-                            0) == 0) {
-            LspnFrameHeader hdr;
-            uint8_t *rep = nullptr;
-            if (lspn_recv_frame(fd, &hdr, &rep, nullptr, 0, nullptr) == 0 && rep) {
-                char *cstr = static_cast<char *>(malloc(hdr.payload_len + 1));
-                if (cstr) {
-                    memcpy(cstr, rep, hdr.payload_len);
-                    cstr[hdr.payload_len] = '\0';
-                    result = env->NewStringUTF(cstr);
-                    free(cstr);
-                }
-                free(rep);
-            }
-        }
-        close(fd);
-    }
+    uint32_t plen = static_cast<uint32_t>(strlen(payload));
+    uint8_t *rep = nullptr;
+    uint32_t rep_len = 0;
+
+    pthread_mutex_lock(&g_daemon_mutex);
+    int rc = daemon_rpc_locked(static_cast<uint16_t>(opcode), payload, plen, true, &rep, &rep_len, nullptr);
+    pthread_mutex_unlock(&g_daemon_mutex);
+
     if (jpayload) env->ReleaseStringUTFChars(jpayload, payload);
+
+    jstring result = nullptr;
+    if (rc == 0 && rep) {
+        result = utf8_to_jstring(env, rep, rep_len);
+        free(rep);
+    }
     return result;
 }
 
-jint JNICALL native_open_remote_file_fd(JNIEnv *env, jclass, jstring jpayload) {
+jint JNICALL native_open_fd_rpc(JNIEnv *env, jclass, jint opcode, jstring jpayload) {
     const char *payload = jpayload ? env->GetStringUTFChars(jpayload, nullptr) : "";
-    int fd = lspn_uds_connect(LSPN_DEFAULT_SOCKET);
+    uint32_t plen = static_cast<uint32_t>(strlen(payload));
     int out_fd = -1;
-    if (fd >= 0) {
-        if (lspn_send_frame(fd,
-                            LSPN_OP_REMOTE_FILE_OPEN,
-                            payload,
-                            static_cast<uint32_t>(strlen(payload)),
-                            nullptr,
-                            0) == 0) {
-            LspnFrameHeader hdr;
-            uint8_t *rep = nullptr;
-            int fds[4] = {-1, -1, -1, -1};
-            uint32_t fd_count = 0;
-            if (lspn_recv_frame(fd, &hdr, &rep, fds, 4, &fd_count) == 0) {
-                if (fd_count >= 1) {
-                    out_fd = fds[0];
-                    for (uint32_t i = 1; i < fd_count; ++i) close(fds[i]);
-                }
-                free(rep);
-            }
-        }
-        close(fd);
-    }
+
+    pthread_mutex_lock(&g_daemon_mutex);
+    (void)daemon_rpc_locked(static_cast<uint16_t>(opcode), payload, plen, true, nullptr, nullptr, &out_fd);
+    pthread_mutex_unlock(&g_daemon_mutex);
+
     if (jpayload) env->ReleaseStringUTFChars(jpayload, payload);
     return static_cast<jint>(out_fd);
+}
+
+jboolean JNICALL native_has_daemon_channel(JNIEnv *, jclass) {
+    pthread_mutex_lock(&g_daemon_mutex);
+    bool ok = (g_daemon_fd >= 0);
+    pthread_mutex_unlock(&g_daemon_mutex);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 bool init_lsplant(JNIEnv *env) {
@@ -388,7 +765,8 @@ bool register_jni_natives(JNIEnv *env, jobject fw_classloader) {
         {"makeInheritable", "(Ljava/lang/Class;)Z", reinterpret_cast<void *>(native_make_inheritable)},
         {"gettid", "()I", reinterpret_cast<void *>(native_gettid)},
         {"findClassInitializer", "(Ljava/lang/Class;)Ljava/lang/reflect/Method;", reinterpret_cast<void *>(native_find_class_initializer)},
-        {"nativeInvokeSpecial", "(Ljava/lang/reflect/Method;Ljava/lang/Class;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", reinterpret_cast<void *>(native_invoke_special)},
+        {"nativeInvokeNonVirtual", "(Ljava/lang/reflect/Executable;Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;", reinterpret_cast<void *>(native_invoke_nonvirtual)},
+        {"nativeLoadNativeInit", "(Ljava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void *>(native_load_native_init)},
     };
     if (env->RegisterNatives(hook_bridge_cls, hook_methods, sizeof(hook_methods) / sizeof(hook_methods[0])) != 0) {
         env->ExceptionClear();
@@ -401,7 +779,8 @@ bool register_jni_natives(JNIEnv *env, jobject fw_classloader) {
         static const JNINativeMethod ipc_methods[] = {
             {"nativeSendLog", "(ILjava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void *>(native_send_log)},
             {"nativeJsonQuery", "(ILjava/lang/String;)Ljava/lang/String;", reinterpret_cast<void *>(native_ipc_json_query)},
-            {"nativeOpenRemoteFileFd", "(Ljava/lang/String;)I", reinterpret_cast<void *>(native_open_remote_file_fd)},
+            {"nativeOpenFdRpc", "(ILjava/lang/String;)I", reinterpret_cast<void *>(native_open_fd_rpc)},
+            {"nativeHasDaemonChannel", "()Z", reinterpret_cast<void *>(native_has_daemon_channel)},
         };
         env->RegisterNatives(ipc_cls, ipc_methods, sizeof(ipc_methods) / sizeof(ipc_methods[0]));
         env->ExceptionClear();
@@ -427,7 +806,6 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
     LspnZygiskCheckReplyHeader reply;
     memcpy(&reply, local.buf, sizeof(reply));
     size_t pos = sizeof(LspnZygiskCheckReplyHeader);
-    // Skip core_dex (already loaded in lspd_bridge_bootstrap)
     if (pos + reply.core_dex_len > local.len) {
         free(local.buf);
         free(local.package_name);
@@ -456,6 +834,7 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
     jobjectArray mod_pkgs = env->NewObjectArray(mod_count, str_cls, nullptr);
     jobjectArray mod_apks = env->NewObjectArray(mod_count, str_cls, nullptr);
     jobjectArray mod_inits = env->NewObjectArray(mod_count, str_cls, nullptr);
+    jobjectArray mod_natives = env->NewObjectArray(mod_count, str_cls, nullptr);
     jintArray mod_apis = env->NewIntArray(mod_count);
     jobjectArray mod_dex_arrays = env->NewObjectArray(mod_count, bb_arr_cls, nullptr);
     jobjectArray mod_pref_groups = env->NewObjectArray(mod_count, str_arr_cls, nullptr);
@@ -476,19 +855,22 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
         memcpy(&mh, local.buf + pos, sizeof(mh));
         pos += sizeof(mh);
 
-        size_t need = static_cast<size_t>(mh.pkg_len) + mh.apk_path_len + mh.init_classes_len;
+        size_t need = static_cast<size_t>(mh.pkg_len) + mh.apk_path_len + mh.init_classes_len + mh.native_libs_len;
         if (pos + need > local.len) break;
 
         jstring jpkg = make_jstr(mh.pkg_len);
         jstring japk = make_jstr(mh.apk_path_len);
         jstring jinit = make_jstr(mh.init_classes_len);
+        jstring jnative = make_jstr(mh.native_libs_len);
 
         env->SetObjectArrayElement(mod_pkgs, i, jpkg);
         env->SetObjectArrayElement(mod_apks, i, japk);
         env->SetObjectArrayElement(mod_inits, i, jinit);
+        env->SetObjectArrayElement(mod_natives, i, jnative);
         env->DeleteLocalRef(jpkg);
         env->DeleteLocalRef(japk);
         env->DeleteLocalRef(jinit);
+        env->DeleteLocalRef(jnative);
 
         if (apis_buf) {
             apis_buf[i] = static_cast<jint>((static_cast<uint32_t>(mh.flags) << 16) | mh.api_version);
@@ -541,7 +923,7 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
         "loadPayload",
         "(Ljava/lang/ClassLoader;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;"
         "IZLjava/lang/String;Ljava/lang/String;"
-        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;"
+        "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[[Ljava/nio/ByteBuffer;"
         "[[Ljava/lang/String;[[Ljava/lang/String;)V");
 
     if (load_payload) {
@@ -561,6 +943,7 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
             mod_pkgs,
             mod_apks,
             mod_inits,
+            mod_natives,
             mod_apis,
             mod_dex_arrays,
             mod_pref_groups,
@@ -585,7 +968,6 @@ void JNICALL native_consume_payload(JNIEnv *env, jclass boot_cls, jobject fw_cl)
 
 extern "C" {
 
-// Single exported symbol in liblspd_bridge.so (all other symbols hidden).
 __attribute__((visibility("default")))
 int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     if (!jni_env_raw || !args || !args->reply_payload ||
@@ -593,6 +975,15 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         return -1;
     }
     auto *env = static_cast<JNIEnv *>(jni_env_raw);
+
+    // Keep dup of the root-authenticated persistent UDS FD handed to system_server
+    if (args->is_system_server && args->fds && args->fd_count >= 1 && args->fds[0] >= 0) {
+        pthread_mutex_lock(&g_daemon_mutex);
+        if (g_daemon_fd >= 0) close(g_daemon_fd);
+        g_daemon_fd = dup(args->fds[0]);
+        pthread_mutex_unlock(&g_daemon_mutex);
+        LOGI("system_server persistent daemon UDS fd=%d", g_daemon_fd);
+    }
 
     if (!init_lsplant(env)) {
         return -2;
@@ -637,9 +1028,6 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
         return -6;
     }
 
-    // Save raw reply payload in native C++ memory so ZERO module/pref Java heap allocations
-    // happen during Zygote postServerSpecialize / postAppSpecialize (prevents ART 15/16
-    // WaitForFlipFunction GC deadlock while HeapTaskDaemon is not yet started!).
     pthread_mutex_lock(&g_saved_mutex);
     free(g_saved_payload.buf);
     free(g_saved_payload.package_name);
@@ -656,7 +1044,6 @@ int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs *args) {
     g_saved_payload.process_name = strdup(args->process_name ? args->process_name : "");
     pthread_mutex_unlock(&g_saved_mutex);
 
-    // Load `org.lsposed.ng.core.Bootstrap`, register `nativeConsumePayload`, and call lightweight `arm(...)`
     jmethodID load_class = env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     jstring boot_name = env->NewStringUTF("org.lsposed.ng.core.Bootstrap");
     auto boot_cls = static_cast<jclass>(env->CallObjectMethod(fw_cl, load_class, boot_name));

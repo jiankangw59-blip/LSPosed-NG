@@ -36,20 +36,7 @@ public final class ModernXposedImpl implements XposedInterface {
     public ModernXposedImpl(String modulePackage, String apkPath, boolean defaultProtective) {
         this.modulePackage = modulePackage;
         this.defaultProtective = defaultProtective;
-        ApplicationInfo ai = new ApplicationInfo();
-        ai.packageName = modulePackage;
-        ai.sourceDir = apkPath != null ? apkPath : "";
-        ai.publicSourceDir = ai.sourceDir;
-        ai.dataDir = "/data/user/0/" + modulePackage;
-        ai.deviceProtectedDataDir = "/data/user_de/0/" + modulePackage;
-        ai.enabled = true;
-        if (apkPath != null) {
-            int idx = apkPath.lastIndexOf('/');
-            if (idx > 0) {
-                ai.nativeLibraryDir = apkPath.substring(0, idx) + "/lib/arm64";
-            }
-        }
-        this.moduleAppInfo = ai;
+        this.moduleAppInfo = org.lsposed.ng.core.Bootstrap.resolveModuleApplicationInfo(modulePackage, apkPath);
     }
 
     public List<HookHandle> getActiveHandles() {
@@ -78,12 +65,12 @@ public final class ModernXposedImpl implements XposedInterface {
 
     @Override
     public String getFrameworkVersion() {
-        return "2.2.2-ng";
+        return "2.2.2";
     }
 
     @Override
     public long getFrameworkVersionCode() {
-        return 8000L;
+        return 7962L;
     }
 
     @Override
@@ -135,7 +122,7 @@ public final class ModernXposedImpl implements XposedInterface {
 
     @Override
     public SharedPreferences getRemotePreferences(String group) {
-        return new RemotePreferences(modulePackage, group != null ? group : "default");
+        return RemotePreferences.get(modulePackage, group != null ? group : "default");
     }
 
     @Override
@@ -324,7 +311,11 @@ public final class ModernXposedImpl implements XposedInterface {
         @Override
         public Object invokeSpecial(Object thisObject, Object... args)
                 throws InvocationTargetException, IllegalArgumentException, IllegalAccessException {
-            return invoke(thisObject, args);
+            try {
+                return HookBridge.invokeSpecial(method, thisObject, args);
+            } catch (Throwable t) {
+                throw new InvocationTargetException(t);
+            }
         }
     }
 
@@ -349,7 +340,7 @@ public final class ModernXposedImpl implements XposedInterface {
                 if (type instanceof Type.Chain) {
                     return HookBridge.invokeChain(ctor, ((Type.Chain) type).maxPriority(), thisObject, args);
                 }
-                return HookBridge.invokeOriginal(ctor, thisObject, args);
+                return HookBridge.invokeConstructor(ctor, thisObject, args);
             } catch (Throwable t) {
                 throw new InvocationTargetException(t);
             }
@@ -358,7 +349,11 @@ public final class ModernXposedImpl implements XposedInterface {
         @Override
         public Object invokeSpecial(Object thisObject, Object... args)
                 throws InvocationTargetException, IllegalArgumentException, IllegalAccessException {
-            return invoke(thisObject, args);
+            try {
+                return HookBridge.invokeConstructor(ctor, thisObject, args);
+            } catch (Throwable t) {
+                throw new InvocationTargetException(t);
+            }
         }
 
         @SuppressWarnings("unchecked")

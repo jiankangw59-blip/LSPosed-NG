@@ -104,14 +104,25 @@ fn run_logcat_collector(state: Arc<DaemonState>) {
     use std::time::Duration;
 
     let log_file_path = state.data_dir.join("log").join("modules_ng.log");
+    let verbose_file_path = state.data_dir.join("log").join("verbose_ng.log");
     let _ = std::fs::create_dir_all(state.data_dir.join("log"));
+    let _ = OpenOptions::new().create(true).append(true).open(&log_file_path);
+    let _ = OpenOptions::new().create(true).append(true).open(&verbose_file_path);
 
     loop {
         if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
         let Ok(mut child) = Command::new("/system/bin/logcat")
-            .args(["-v", "time", "-s", "LSPosed-NG:*", "LSPosed-Bridge:*", "Xposed:*"])
+            .args([
+                "-v",
+                "time",
+                "-s",
+                "LSPosed-NG:*",
+                "LSPosed-Bridge:*",
+                "LSPosed:*",
+                "Xposed:*",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -130,14 +141,27 @@ fn run_logcat_collector(state: Arc<DaemonState>) {
                 if line.starts_with("---------") || line.trim().is_empty() {
                     continue;
                 }
-                // Rotate at 2 MiB
-                if let Ok(meta) = std::fs::metadata(&log_file_path) {
-                    if meta.len() > 2 * 1024 * 1024 {
-                        let old = state.data_dir.join("log").join("modules_ng.log.old");
-                        let _ = std::fs::rename(&log_file_path, old);
+                let is_bridge_or_xposed =
+                    line.contains("LSPosed-Bridge") || line.contains("Xposed");
+                if is_bridge_or_xposed {
+                    if let Ok(meta) = std::fs::metadata(&log_file_path) {
+                        if meta.len() > 2 * 1024 * 1024 {
+                            let old = state.data_dir.join("log").join("modules_ng.log.old");
+                            let _ = std::fs::rename(&log_file_path, old);
+                        }
+                    }
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file_path) {
+                        let _ = writeln!(f, "{line}");
                     }
                 }
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file_path) {
+                // Always record full framework + bridge output into verbose_ng.log
+                if let Ok(meta) = std::fs::metadata(&verbose_file_path) {
+                    if meta.len() > 4 * 1024 * 1024 {
+                        let old = state.data_dir.join("log").join("verbose_ng.log.old");
+                        let _ = std::fs::rename(&verbose_file_path, old);
+                    }
+                }
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&verbose_file_path) {
                     let _ = writeln!(f, "{line}");
                 }
                 // Parse priority char from `MM-DD HH:MM:SS.mmm L/Tag( PID): msg`

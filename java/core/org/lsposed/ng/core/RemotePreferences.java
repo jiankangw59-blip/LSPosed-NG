@@ -1,6 +1,10 @@
 package org.lsposed.ng.core;
 
 import android.content.SharedPreferences;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Parcel;
+import android.os.RemoteException;
 import android.util.Base64;
 import android.util.Xml;
 import java.io.ByteArrayInputStream;
@@ -15,22 +19,56 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
 /**
- * Read-only SharedPreferences implementation backed by preloaded module preferences
- * delivered inline from Rust `lspd`:
- *   1. Android `shared_prefs/*.xml` (including LSPosed v2.x `<misc_path>/prefs/<pkg>/*.xml`)
- *   2. SQLite `module_configs` Java-serialized BLOBs (`{"__lspn_jser__": {"k": "<base64>"}}`)
- *   3. Plain JSON fallback / live UDS fallback in privileged processes.
+ * Live-updating, read-only SharedPreferences backed by:
+ *   1. Preloaded snapshot from Rust `lspd` (instant zero-latency boot availability)
+ *   2. Live query + real-time cross-process change broadcast via `BridgeHub` Binder!
+ *
+ * Full parity with official LSPosed:
+ *   - Supports `registerOnSharedPreferenceChangeListener` / `unregisterOnSharedPreferenceChangeListener`
+ *   - Immediately receives `updateRemotePreferences` diffs pushed from the module's UI app
+ *   - Supports `reload()` & `getVersion()` for `XSharedPreferences.hasFileChanged()`
  */
 public final class RemotePreferences implements SharedPreferences {
     // modulePkg -> (groupName -> ordered list of raw XML / JSON / __lspn_jser__ blobs)
     private static final ConcurrentHashMap<String, ConcurrentHashMap<String, CopyOnWriteArrayList<String>>> PRELOADED =
             new ConcurrentHashMap<>();
 
-    private final Map<String, Object> values = new HashMap<>();
+    // Cached instances per (modulePkg + '\0' + group) so listeners & updates stay unified
+    private static final ConcurrentHashMap<String, RemotePreferences> CACHE = new ConcurrentHashMap<>();
+
+    private final String modulePkg;
+    private final String group;
+    private final ConcurrentHashMap<String, Object> values = new ConcurrentHashMap<>();
+    private final CopyOnWriteArraySet<OnSharedPreferenceChangeListener> listeners = new CopyOnWriteArraySet<>();
+    private final AtomicLong version = new AtomicLong(1);
+    private volatile boolean subscribed = false;
+
+    private final Binder changeCallback = new Binder() {
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == 1) {
+                data.enforceInterface(BridgeHub.PREFS_LISTENER_DESCRIPTOR);
+                Bundle diff = data.readInt() != 0 ? Bundle.CREATOR.createFromParcel(data) : null;
+                if (diff != null) {
+                    applyDiffAndNotify(diff);
+                }
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    };
+
+    public static RemotePreferences get(String modulePkg, String group) {
+        String pkg = modulePkg != null ? modulePkg : "";
+        String g = group != null ? group : "default";
+        return CACHE.computeIfAbsent(pkg + "\0" + g, k -> new RemotePreferences(pkg, g));
+    }
 
     public static void registerPreloaded(String modulePkg, String[] groups, String[] contents) {
         if (modulePkg == null || groups == null || contents == null) return;
@@ -59,15 +97,106 @@ public final class RemotePreferences implements SharedPreferences {
     }
 
     public RemotePreferences(String modulePkg, String group) {
-        String effectiveGroup = group != null ? group : "default";
-        List<String> blobs = findPreloaded(modulePkg, effectiveGroup);
+        this.modulePkg = modulePkg != null ? modulePkg : "";
+        this.group = group != null ? group : "default";
+        loadInitial();
+    }
+
+    private void loadInitial() {
+        List<String> blobs = findPreloaded(modulePkg, group);
         if (blobs != null && !blobs.isEmpty()) {
             for (String raw : blobs) {
-                parseRaw(raw);
+                parseRawInto(raw, values);
             }
-        } else {
-            String live = IpcBridge.queryRemotePrefsJson(modulePkg, effectiveGroup);
-            parseRaw(live);
+        }
+        // Overlay live daemon value if BridgeHub is available
+        String live = IpcBridge.queryRemotePrefsJson(modulePkg, group);
+        if (live != null && live.length() > 2) {
+            parseRawInto(live, values);
+        }
+        ensureSubscribed();
+    }
+
+    public void reload() {
+        ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
+        List<String> blobs = findPreloaded(modulePkg, group);
+        if (blobs != null) {
+            for (String raw : blobs) {
+                parseRawInto(raw, fresh);
+            }
+        }
+        String live = IpcBridge.queryRemotePrefsJson(modulePkg, group);
+        if (live != null && live.length() > 2) {
+            parseRawInto(live, fresh);
+        }
+        if (!fresh.equals(values)) {
+            values.clear();
+            values.putAll(fresh);
+            version.incrementAndGet();
+        }
+        ensureSubscribed();
+    }
+
+    public long getVersion() {
+        return version.get();
+    }
+
+    private void ensureSubscribed() {
+        if (subscribed || modulePkg.isEmpty()) return;
+        if (BridgeHub.clientRegisterPrefsListener(modulePkg, group, changeCallback)) {
+            subscribed = true;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void applyDiffAndNotify(Bundle diff) {
+        List<String> changedKeys = new ArrayList<>();
+        if (diff.getBoolean("clear", false)) {
+            changedKeys.addAll(values.keySet());
+            values.clear();
+        }
+        Object delObj = diff.get("delete");
+        if (delObj instanceof Iterable<?>) {
+            for (Object k : (Iterable<?>) delObj) {
+                if (k != null) {
+                    String ks = String.valueOf(k);
+                    values.remove(ks);
+                    if (!changedKeys.contains(ks)) changedKeys.add(ks);
+                }
+            }
+        } else if (delObj instanceof String[]) {
+            for (String k : (String[]) delObj) {
+                values.remove(k);
+                if (!changedKeys.contains(k)) changedKeys.add(k);
+            }
+        }
+        Object putObj = diff.get("put");
+        if (putObj instanceof Map<?, ?>) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) putObj).entrySet()) {
+                if (e.getKey() != null) {
+                    String ks = String.valueOf(e.getKey());
+                    if (e.getValue() == null) values.remove(ks);
+                    else values.put(ks, e.getValue());
+                    if (!changedKeys.contains(ks)) changedKeys.add(ks);
+                }
+            }
+        } else if (putObj instanceof Bundle) {
+            Bundle pb = (Bundle) putObj;
+            for (String k : pb.keySet()) {
+                Object v = pb.get(k);
+                if (v == null) values.remove(k);
+                else values.put(k, v);
+                if (!changedKeys.contains(k)) changedKeys.add(k);
+            }
+        }
+        version.incrementAndGet();
+        for (String key : changedKeys) {
+            for (OnSharedPreferenceChangeListener l : listeners) {
+                try {
+                    l.onSharedPreferenceChanged(this, key);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -84,18 +213,24 @@ public final class RemotePreferences implements SharedPreferences {
         return null;
     }
 
-    private void parseRaw(String raw) {
+    public static Map<String, Object> parseRawToMap(String raw) {
+        Map<String, Object> out = new HashMap<>();
+        parseRawInto(raw, out);
+        return out;
+    }
+
+    private static void parseRawInto(String raw, Map<String, Object> target) {
         if (raw == null) return;
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return;
         if (trimmed.startsWith("<")) {
-            parseAndroidPrefsXml(trimmed);
+            parseAndroidPrefsXml(trimmed, target);
         } else if (trimmed.startsWith("{")) {
-            parseJson(trimmed);
+            parseJson(trimmed, target);
         }
     }
 
-    private void parseJson(String json) {
+    private static void parseJson(String json, Map<String, Object> target) {
         try {
             JSONObject obj = new JSONObject(json);
             JSONObject jser = obj.optJSONObject("__lspn_jser__");
@@ -107,7 +242,7 @@ public final class RemotePreferences implements SharedPreferences {
                     if (b64 == null) continue;
                     Object decoded = decodeJavaSerialized(b64);
                     if (decoded != null) {
-                        values.put(k, decoded);
+                        target.put(k, decoded);
                     }
                 }
                 return;
@@ -115,13 +250,16 @@ public final class RemotePreferences implements SharedPreferences {
             java.util.Iterator<String> it = obj.keys();
             while (it.hasNext()) {
                 String k = it.next();
-                values.put(k, obj.opt(k));
+                Object v = obj.opt(k);
+                if (v != null && v != JSONObject.NULL) {
+                    target.put(k, v);
+                }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private static Object decodeJavaSerialized(String b64) {
+    public static Object decodeJavaSerialized(String b64) {
         try {
             byte[] raw = Base64.decode(b64, Base64.DEFAULT);
             if (raw == null || raw.length == 0) return null;
@@ -137,7 +275,7 @@ public final class RemotePreferences implements SharedPreferences {
         }
     }
 
-    private void parseAndroidPrefsXml(String xml) {
+    private static void parseAndroidPrefsXml(String xml, Map<String, Object> target) {
         try {
             XmlPullParser parser = Xml.newPullParser();
             parser.setInput(new StringReader(xml));
@@ -150,19 +288,19 @@ public final class RemotePreferences implements SharedPreferences {
                     String name = parser.getAttributeValue(null, "name");
                     String val = parser.getAttributeValue(null, "value");
                     if ("boolean".equals(tag) && name != null && val != null) {
-                        values.put(name, Boolean.parseBoolean(val));
+                        target.put(name, Boolean.parseBoolean(val));
                     } else if ("int".equals(tag) && name != null && val != null) {
-                        values.put(name, Integer.parseInt(val));
+                        target.put(name, Integer.parseInt(val));
                     } else if ("long".equals(tag) && name != null && val != null) {
-                        values.put(name, Long.parseLong(val));
+                        target.put(name, Long.parseLong(val));
                     } else if ("float".equals(tag) && name != null && val != null) {
-                        values.put(name, Float.parseFloat(val));
+                        target.put(name, Float.parseFloat(val));
                     } else if ("string".equals(tag)) {
                         String text = parser.nextText();
                         if (currentSet != null) {
                             currentSet.add(text);
                         } else if (name != null) {
-                            values.put(name, text);
+                            target.put(name, text);
                         }
                     } else if ("set".equals(tag) && name != null) {
                         currentSetName = name;
@@ -170,7 +308,7 @@ public final class RemotePreferences implements SharedPreferences {
                     }
                 } else if (event == XmlPullParser.END_TAG) {
                     if ("set".equals(parser.getName()) && currentSetName != null && currentSet != null) {
-                        values.put(currentSetName, currentSet);
+                        target.put(currentSetName, currentSet);
                         currentSetName = null;
                         currentSet = null;
                     }
@@ -183,7 +321,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public Map<String, ?> getAll() {
-        return Collections.unmodifiableMap(values);
+        return Collections.unmodifiableMap(new HashMap<>(values));
     }
 
     @Override
@@ -258,8 +396,17 @@ public final class RemotePreferences implements SharedPreferences {
     }
 
     @Override
-    public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {}
+    public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {
+        if (listener != null) {
+            listeners.add(listener);
+            ensureSubscribed();
+        }
+    }
 
     @Override
-    public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {}
+    public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
+        }
+    }
 }

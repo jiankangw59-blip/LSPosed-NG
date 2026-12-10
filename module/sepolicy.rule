@@ -3,6 +3,10 @@ typeattribute lsposed_file mlstrustedobject
 allow domain lsposed_file dir *
 allow domain lsposed_file file *
 allow system_server apk_data_file file execute
+allow system_server su unix_stream_socket { read write getattr getopt setopt shutdown }
+allow system_server magisk unix_stream_socket { read write getattr getopt setopt shutdown }
+allow domain su fd use
+allow domain magisk fd use
 
 allow artd dex2oat process2 nosuid_transition
 allow installd dex2oat process2 nosuid_transition

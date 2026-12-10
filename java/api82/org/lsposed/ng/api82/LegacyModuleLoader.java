@@ -1,24 +1,29 @@
 package org.lsposed.ng.api82;
 
 import android.app.AppComponentFactory;
+import android.app.Application;
 import android.content.pm.ApplicationInfo;
-import dalvik.system.InMemoryDexClassLoader;
-import dalvik.system.PathClassLoader;
+import android.content.res.Resources;
+import android.content.res.XResources;
+import de.robv.android.xposed.IXposedHookInitPackageResources;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.callbacks.XC_InitPackageResources;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import org.lsposed.ng.core.Bootstrap;
 import org.lsposed.ng.core.IpcBridge;
 
 /**
- * Loads Legacy Xposed API 82 modules (`assets/xposed_init`) from anonymous memfd ByteBuffers
- * and dispatches `initZygote` + `handleLoadPackage` callbacks.
+ * Loads Legacy Xposed API 82 modules (`assets/xposed_init`) and dispatches
+ * `initZygote`, `handleLoadPackage`, `handleInitPackageResources`, AND callbacks
+ * dynamically registered via `XposedBridge.hookLoadPackage` / `hookInitPackageResources`.
  */
 public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
     private final List<IXposedHookLoadPackage> loadPackageHooks = new ArrayList<>();
+    private final List<IXposedHookInitPackageResources> initResourcesHooks = new ArrayList<>();
     private String processName = "";
 
     @Override
@@ -54,6 +59,9 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
                     if (instance instanceof IXposedHookLoadPackage) {
                         loadPackageHooks.add((IXposedHookLoadPackage) instance);
                     }
+                    if (instance instanceof IXposedHookInitPackageResources) {
+                        initResourcesHooks.add((IXposedHookInitPackageResources) instance);
+                    }
                     IpcBridge.sendLog(4, "LSPosed-NG",
                             "Loaded API 82 module " + spec.packageName + " (" + clsName + ")");
                 } catch (Throwable t) {
@@ -70,7 +78,6 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
                                 ApplicationInfo appInfo,
                                 ClassLoader defaultClassLoader,
                                 boolean isFirstPackage) {
-        // Legacy API 82 dispatches once the final app ClassLoader is ready in onPackageReady.
     }
 
     @Override
@@ -93,6 +100,49 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
                 IpcBridge.sendLog(6, "LSPosed-NG", "Legacy handleLoadPackage error:\n" + android.util.Log.getStackTraceString(t));
             }
         }
+        for (Object cb : XposedBridge.getLoadedPackageCallbacksSnapshot()) {
+            if (cb instanceof XC_LoadPackage) {
+                try {
+                    ((XC_LoadPackage) cb).handleLoadPackage(lpp);
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG", "XC_LoadPackage callback error:\n" + android.util.Log.getStackTraceString(t));
+                }
+            }
+        }
+
+        Object[] dynResCbs = XposedBridge.getInitPackageResourcesCallbacksSnapshot();
+        if (!initResourcesHooks.isEmpty() || dynResCbs.length > 0) {
+            dispatchInitResources(packageName);
+        }
+    }
+
+    private void dispatchInitResources(String packageName) {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Application app = (Application) atCls.getDeclaredMethod("currentApplication").invoke(null);
+            Resources baseRes = app != null ? app.getResources() : Resources.getSystem();
+            if (baseRes == null) return;
+            XC_InitPackageResources.InitPackageResourcesParam param = new XC_InitPackageResources.InitPackageResourcesParam();
+            param.packageName = packageName;
+            param.res = new XResources(packageName, baseRes);
+            for (IXposedHookInitPackageResources hook : initResourcesHooks) {
+                try {
+                    hook.handleInitPackageResources(param);
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG", "handleInitPackageResources error:\n" + android.util.Log.getStackTraceString(t));
+                }
+            }
+            for (Object cb : XposedBridge.getInitPackageResourcesCallbacksSnapshot()) {
+                if (cb instanceof XC_InitPackageResources) {
+                    try {
+                        ((XC_InitPackageResources) cb).handleInitPackageResources(param);
+                    } catch (Throwable t) {
+                        IpcBridge.sendLog(6, "LSPosed-NG", "XC_InitPackageResources callback error:\n" + android.util.Log.getStackTraceString(t));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -109,6 +159,15 @@ public final class LegacyModuleLoader implements Bootstrap.ApiLayerBridge {
                 hook.handleLoadPackage(lpp);
             } catch (Throwable t) {
                 IpcBridge.sendLog(6, "LSPosed-NG", "Legacy system_server hook error:\n" + android.util.Log.getStackTraceString(t));
+            }
+        }
+        for (Object cb : XposedBridge.getLoadedPackageCallbacksSnapshot()) {
+            if (cb instanceof XC_LoadPackage) {
+                try {
+                    ((XC_LoadPackage) cb).handleLoadPackage(lpp);
+                } catch (Throwable t) {
+                    IpcBridge.sendLog(6, "LSPosed-NG", "XC_LoadPackage system_server error:\n" + android.util.Log.getStackTraceString(t));
+                }
             }
         }
     }

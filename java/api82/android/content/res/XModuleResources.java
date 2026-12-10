@@ -9,6 +9,9 @@ public class XModuleResources extends Resources {
     }
 
     public static XModuleResources createInstance(String path, XResources origRes) {
+        if (path == null) {
+            throw new IllegalArgumentException("path must not be null");
+        }
         try {
             AssetManager am = AssetManager.class.getDeclaredConstructor().newInstance();
             Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
@@ -21,5 +24,9 @@ public class XModuleResources extends Resources {
         } catch (Throwable t) {
             throw new RuntimeException(t);
         }
+    }
+
+    public XResForwarder fwd(int id) {
+        return new XResForwarder(this, id);
     }
 }

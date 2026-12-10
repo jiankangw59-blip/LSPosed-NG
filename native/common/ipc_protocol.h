@@ -24,6 +24,12 @@ enum LspnOpCode : uint16_t {
     LSPN_OP_REMOTE_FILE_LIST       = 0x0007,
     LSPN_OP_REMOTE_FILE_OPEN       = 0x0008,
     LSPN_OP_HOOK_DEBUG_RECORD      = 0x0009,
+    LSPN_OP_REMOTE_PREFS_SET       = 0x000A,
+    LSPN_OP_REMOTE_PREFS_DELETE    = 0x000B,
+    LSPN_OP_REMOTE_FILE_OPEN_RW    = 0x000C,
+    LSPN_OP_REMOTE_FILE_DELETE     = 0x000D,
+    LSPN_OP_LOGS_OPEN_FD           = 0x000E,
+    LSPN_OP_MANAGER_OP             = 0x000F,
     LSPN_OP_CTL_REQUEST            = 0x0100,
     LSPN_OP_CTL_RESPONSE           = 0x0101,
     LSPN_OP_ERROR                  = 0xFFFF,
@@ -37,6 +43,7 @@ enum LspnApiFlags : uint8_t {
     LSPN_FLAG_ENABLE_RES_HOOK      = 1u << 4,
     LSPN_FLAG_NEED_API_100         = 1u << 5,
     LSPN_FLAG_IS_SELF_MODULE       = 1u << 6,
+    LSPN_FLAG_IS_PARASITIC_HOST    = 1u << 7,
 };
 
 enum LspnTargetAbi : uint8_t {
@@ -98,6 +105,7 @@ typedef struct LspnModuleDescHeader {
     uint16_t pkg_len;
     uint16_t apk_path_len;
     uint16_t init_classes_len;
+    uint16_t native_libs_len;
 } LspnModuleDescHeader;
 
 #pragma pack(pop)

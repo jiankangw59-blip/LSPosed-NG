@@ -175,7 +175,13 @@ impl DaemonState {
             None
         };
 
-        if matched.is_empty() && self_module_row.is_none() {
+        let is_parasitic_host = !req.is_system_server && req.package_name == "com.android.shell";
+
+        if !req.is_system_server
+            && !is_parasitic_host
+            && matched.is_empty()
+            && self_module_row.is_none()
+        {
             self.skipped_non_scoped.fetch_add(1, Ordering::Relaxed);
             return (ZygiskCheckReply::skip(), Vec::new());
         }
@@ -195,6 +201,9 @@ impl DaemonState {
         if self_module_row.is_some() {
             flags |= api_flags::IS_SELF_MODULE;
         }
+        if is_parasitic_host {
+            flags |= api_flags::IS_PARASITIC_HOST;
+        }
 
         // Collect module metadata and determine exact API layers needed (82 vs 100–102)
         let mut resolved = Vec::with_capacity(matched.len() + usize::from(self_module_row.is_some()));
@@ -212,7 +221,7 @@ impl DaemonState {
                 None
             };
 
-            let (api_ver, mod_flags, init_classes) = if let Some(m) = meta {
+            let (api_ver, mod_flags, init_classes, native_libs) = if let Some(m) = meta {
                 let mut mf = 0u16;
                 if m.static_scope {
                     mf |= 1 << 0;
@@ -223,9 +232,14 @@ impl DaemonState {
                 if m.protective_exception_mode {
                     mf |= 1 << 2;
                 }
-                (m.api_version, mf, m.init_classes.join("\n"))
+                (
+                    m.api_version,
+                    mf,
+                    m.init_classes.join("\n"),
+                    m.native_libs.join("\n"),
+                )
             } else {
-                (82, 0, String::new())
+                (82, 0, String::new(), String::new())
             };
 
             if api_ver >= 101 {
@@ -235,7 +249,7 @@ impl DaemonState {
             } else {
                 flags |= api_flags::NEED_API_82;
             }
-            resolved.push((row, api_ver, mod_flags, init_classes));
+            resolved.push((row, api_ver, mod_flags, init_classes, native_libs));
         }
 
         // If this process is an enabled module's own app and isn't already in `resolved`,
@@ -251,8 +265,8 @@ impl DaemonState {
                 .map(|s| s.app_pkg_name)
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !resolved.iter().any(|(r, _, _, _)| r.module_pkg_name == self_row.module_pkg_name) {
-                resolved.push((self_row, 102, 0, String::new()));
+            if !resolved.iter().any(|(r, _, _, _, _)| r.module_pkg_name == self_row.module_pkg_name) {
+                resolved.push((self_row, 102, 0, String::new(), String::new()));
             }
             Some(joined)
         } else {
@@ -302,7 +316,7 @@ impl DaemonState {
         // `{"__lspn_jser__":{...}}` so RemotePreferences deserializes exact Java types!
         let misc_path = guard.db.get_misc_path();
         let mut sqlite_prefs: HashMap<String, Vec<PreloadedPrefBlob>> = HashMap::new();
-        for (row, _, _, _) in &resolved {
+        for (row, _, _, _, _) in &resolved {
             if let Ok(groups) = guard.db.list_remote_pref_groups(&row.module_pkg_name, user_id) {
                 let mut list = Vec::new();
                 for g in groups {
@@ -323,27 +337,17 @@ impl DaemonState {
         drop(guard);
 
         let mut descriptors = Vec::with_capacity(resolved.len());
-        let mut total_inline_dex_bytes = 0usize;
-        const MAX_INLINE_DEX_PER_MOD: usize = 2 * 1024 * 1024;
-        const MAX_INLINE_DEX_TOTAL: usize = 6 * 1024 * 1024;
 
-        for (row, api_version, mod_flags, init_classes) in resolved {
-            let mut dex_blobs = Vec::new();
-            if !init_classes.is_empty() && total_inline_dex_bytes < MAX_INLINE_DEX_TOTAL {
-                if let Ok(meta) = std::fs::metadata(&row.apk_path) {
-                    if (meta.len() as usize) <= MAX_INLINE_DEX_PER_MOD {
-                        let extracted = extract_apk_dex_blobs(Path::new(&row.apk_path));
-                        let sum: usize = extracted.iter().map(Vec::len).sum();
-                        if sum <= MAX_INLINE_DEX_PER_MOD && total_inline_dex_bytes + sum <= MAX_INLINE_DEX_TOTAL {
-                            total_inline_dex_bytes += sum;
-                            dex_blobs = extracted;
-                        }
-                    }
-                }
-            }
+        for (row, api_version, mod_flags, init_classes, native_libs) in resolved {
+            // PathClassLoader loads directly from `row.apk_path` (100% original LSPosed parity,
+            // preserving real APK path for anti-tamper checks & ClassLoader.getResource()).
+            // Only extract fallback DEX blobs if the APK path is unreadable by normal apps.
+            let dex_blobs = if !init_classes.is_empty() && !row.apk_path.starts_with("/data/app/") {
+                extract_apk_dex_blobs(Path::new(&row.apk_path))
+            } else {
+                Vec::new()
+            };
 
-            // Collect XML prefs (<misc_path>/prefs/<mod>/ first, then /data/user/...),
-            // overlay SQLite `module_configs`, then overlay any SelfXposedService live edits (`__lspn_rp_*.xml`)!
             let (mut prefs, live_overrides) =
                 collect_module_prefs(&row.module_pkg_name, user_id, misc_path.as_deref());
             if let Some(db_prefs) = sqlite_prefs.remove(&row.module_pkg_name) {
@@ -365,6 +369,7 @@ impl DaemonState {
                 package_name: row.module_pkg_name,
                 apk_path: row.apk_path,
                 init_classes,
+                native_libs,
                 dex_blobs,
                 prefs,
             });
@@ -390,22 +395,95 @@ impl DaemonState {
 
     pub fn handle_remote_prefs(&self, module_pkg: &str, user_id: i32, group: &str) -> Vec<u8> {
         let guard = self.inner.lock().unwrap();
+        let misc_path = guard.db.get_misc_path();
         let map = guard
             .db
             .get_remote_prefs(module_pkg, user_id, group)
             .unwrap_or_default();
-        encode_jser_pref_map(&map)
-            .map(String::into_bytes)
-            .unwrap_or_else(|| b"{}".to_vec())
+        drop(guard);
+
+        if let Some(encoded) = encode_jser_pref_map(&map) {
+            return encoded.into_bytes();
+        }
+        // Fallback to XML prefs under misc_path or app shared_prefs
+        let (base, overrides) = collect_module_prefs(module_pkg, user_id, misc_path.as_deref());
+        for p in overrides.into_iter().chain(base.into_iter()) {
+            if p.group_name == group || p.group_name == group.trim_end_matches(".xml") {
+                return p.content.into_bytes();
+            }
+        }
+        b"{}".to_vec()
+    }
+
+    pub fn handle_remote_prefs_set(&self, payload: &[u8]) -> Vec<u8> {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return b"{\"ok\":false}".to_vec();
+        };
+        let module_pkg = v["module_pkg"].as_str().unwrap_or("");
+        let user_id = v["user_id"].as_i64().unwrap_or(0) as i32;
+        let group = v["group"].as_str().unwrap_or("default");
+        let clear = v["clear"].as_bool().unwrap_or(false);
+        let deletes: Vec<String> = v["delete"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mut puts: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Some(obj) = v["put_b64"].as_object() {
+            for (k, val) in obj {
+                if let Some(b64) = val.as_str() {
+                    if let Some(bytes) = b64_decode(b64) {
+                        puts.push((k.clone(), bytes));
+                    }
+                }
+            }
+        }
+        let guard = self.inner.lock().unwrap();
+        let ok = guard
+            .db
+            .update_remote_prefs(module_pkg, user_id, group, clear, &deletes, &puts)
+            .is_ok();
+        if ok {
+            b"{\"ok\":true}".to_vec()
+        } else {
+            b"{\"ok\":false}".to_vec()
+        }
+    }
+
+    pub fn handle_remote_prefs_delete(&self, payload: &[u8]) -> Vec<u8> {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return b"{\"ok\":false}".to_vec();
+        };
+        let module_pkg = v["module_pkg"].as_str().unwrap_or("");
+        let user_id = v["user_id"].as_i64().unwrap_or(0) as i32;
+        let group = v["group"].as_str().unwrap_or("default");
+        let guard = self.inner.lock().unwrap();
+        let ok = guard.db.delete_remote_prefs(module_pkg, user_id, group).is_ok();
+        if ok {
+            b"{\"ok\":true}".to_vec()
+        } else {
+            b"{\"ok\":false}".to_vec()
+        }
     }
 
     pub fn remote_files_dir(&self, module_pkg: &str) -> PathBuf {
-        // Sanitize package name against path traversal
         let safe: String = module_pkg
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
             .collect();
-        self.data_dir.join("remote").join(safe).join("files")
+        let misc_path = self.inner.lock().unwrap().db.get_misc_path();
+        if let Some(mp) = misc_path {
+            let candidate = PathBuf::from(&mp).join("prefs").join(&safe).join("files");
+            if candidate.is_dir() {
+                return candidate;
+            }
+            let alt = PathBuf::from(&mp).join("remote").join(&safe);
+            if alt.is_dir() {
+                return alt;
+            }
+        }
+        let dir = self.data_dir.join("remote").join(safe).join("files");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     pub fn list_remote_files(&self, module_pkg: &str) -> Vec<String> {
@@ -423,6 +501,200 @@ impl DaemonState {
         }
         names.sort();
         names
+    }
+
+    pub fn delete_remote_file(&self, module_pkg: &str, name: &str) -> bool {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return false;
+        }
+        let path = self.remote_files_dir(module_pkg).join(name);
+        std::fs::remove_file(path).is_ok()
+    }
+
+    pub fn log_file_path(&self, verbose: bool) -> PathBuf {
+        let dir = self.data_dir.join("log");
+        let _ = std::fs::create_dir_all(&dir);
+        if verbose {
+            dir.join("verbose_ng.log")
+        } else {
+            dir.join("modules_ng.log")
+        }
+    }
+
+    pub fn clear_log_file(&self, verbose: bool) -> bool {
+        let path = self.log_file_path(verbose);
+        let _ = std::fs::write(&path, b"");
+        if !verbose {
+            self.inner.lock().unwrap().logs.clear();
+        }
+        true
+    }
+
+    pub fn dump_hook_debug_file(&self) -> String {
+        let dir = self.data_dir.join("log");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("hook-debug-{ts}.txt"));
+        let guard = self.inner.lock().unwrap();
+        let mut body = String::new();
+        for e in &guard.hook_debug {
+            body.push_str(&format!(
+                "[pid={} proc={}] mod={} api={} prio={} id={} target={}\n",
+                e.pid, e.process_name, e.module_pkg, e.api_version, e.priority, e.hook_id, e.target_method
+            ));
+        }
+        let _ = std::fs::write(&path, body.as_bytes());
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Unified JSON RPC handler for `system_server`'s official `ILSPManagerService` implementation.
+    pub fn handle_manager_op(&self, payload: &[u8]) -> Vec<u8> {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return b"{\"ok\":false,\"error\":\"bad json\"}".to_vec();
+        };
+        let op = v["op"].as_str().unwrap_or("");
+        let resp = match op {
+            "get_settings" => {
+                let guard = self.inner.lock().unwrap();
+                serde_json::json!({
+                    "ok": true,
+                    "settings": guard.settings,
+                    "misc_path": guard.db.get_misc_path().unwrap_or_default(),
+                    "active_injections": self.active_injections.load(Ordering::Relaxed),
+                })
+            }
+            "set_setting" => {
+                let key = v["key"].as_str().unwrap_or("");
+                let val = v["value"].as_bool().unwrap_or(false);
+                let mut guard = self.inner.lock().unwrap();
+                match key {
+                    "verbose_log" => guard.settings.verbose_log = val,
+                    "log_to_daemon" => guard.settings.log_to_daemon = val,
+                    "status_notification" => guard.settings.status_notification = val,
+                    "dex_obfuscate" => guard.settings.dex_obfuscate = val,
+                    "api_protection" => guard.settings.api_protection = val,
+                    "hook_debug_enabled" => guard.settings.hook_debug_enabled = val,
+                    "cli_enabled" => guard.settings.cli_enabled = val,
+                    "disable_safe_mode" => guard.settings.disable_safe_mode = val,
+                    "dex2oat_wrapper" => guard.settings.dex2oat_wrapper = val,
+                    "enable_resources_hook" => guard.settings.enable_resources_hook = val,
+                    "force_show_icons" => guard.settings.force_show_icons = val,
+                    _ => {}
+                }
+                let s = guard.settings.clone();
+                let _ = guard.db.save_settings(&s);
+                serde_json::json!({ "ok": true })
+            }
+            "get_modules_full" => {
+                let guard = self.inner.lock().unwrap();
+                let rows = guard.db.list_modules().unwrap_or_default();
+                let mut list = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let meta = guard.module_meta.get(&row.module_pkg_name);
+                    let enabled_users = guard
+                        .db
+                        .get_module_enabled_users(&row.module_pkg_name)
+                        .unwrap_or_default();
+                    list.push(serde_json::json!({
+                        "package_name": row.module_pkg_name,
+                        "apk_path": row.apk_path,
+                        "enabled": row.enabled,
+                        "api_version": meta.map(|m| m.api_version).unwrap_or(82),
+                        "min_api_version": meta.map(|m| m.min_api_version).unwrap_or(82),
+                        "static_scope": meta.map(|m| m.static_scope).unwrap_or(false),
+                        "supports_hot_reload": meta.map(|m| m.supports_hot_reload).unwrap_or(false),
+                        "description": meta.map(|m| m.description.clone()).unwrap_or_default(),
+                        "default_scope": meta.map(|m| m.default_scope.clone()).unwrap_or_default(),
+                        "enabled_users": enabled_users,
+                    }));
+                }
+                serde_json::json!({ "ok": true, "modules": list })
+            }
+            "get_enabled_by_user" => {
+                let guard = self.inner.lock().unwrap();
+                let map = guard.db.get_enabled_modules_by_user().unwrap_or_default();
+                serde_json::json!({ "ok": true, "users": map })
+            }
+            "set_module_enabled_user" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let user_id = v["user_id"].as_i64().unwrap_or(0) as i32;
+                let enabled = v["enabled"].as_bool().unwrap_or(false);
+                let guard = self.inner.lock().unwrap();
+                let ok = guard
+                    .db
+                    .set_module_enabled_user(pkg, user_id, enabled)
+                    .unwrap_or(false);
+                serde_json::json!({ "ok": ok })
+            }
+            "get_scope" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let guard = self.inner.lock().unwrap();
+                let list = guard.db.list_scope(pkg, None).unwrap_or_default();
+                serde_json::json!({ "ok": true, "scope": list })
+            }
+            "set_scope" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let targets: Vec<lspd_protocol::ScopeTarget> =
+                    serde_json::from_value(v["targets"].clone()).unwrap_or_default();
+                let guard = self.inner.lock().unwrap();
+                let ok = guard.db.set_scope(pkg, &targets).unwrap_or(false);
+                serde_json::json!({ "ok": ok })
+            }
+            "update_scope_batch" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let added: Vec<lspd_protocol::ScopeTarget> =
+                    serde_json::from_value(v["added"].clone()).unwrap_or_default();
+                let removed: Vec<lspd_protocol::ScopeTarget> =
+                    serde_json::from_value(v["removed"].clone()).unwrap_or_default();
+                let guard = self.inner.lock().unwrap();
+                let ok = guard
+                    .db
+                    .update_scope_batch(pkg, &added, &removed)
+                    .unwrap_or(false);
+                serde_json::json!({ "ok": ok })
+            }
+            "set_scope_request_blocked" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let user_id = v["user_id"].as_i64().unwrap_or(0) as i32;
+                let blocked = v["blocked"].as_bool().unwrap_or(false);
+                let guard = self.inner.lock().unwrap();
+                let ok = guard
+                    .db
+                    .set_scope_request_blocked(pkg, user_id, blocked)
+                    .is_ok();
+                serde_json::json!({ "ok": ok })
+            }
+            "get_automatic_add" => {
+                let guard = self.inner.lock().unwrap();
+                let list = guard.db.get_automatic_add_modules();
+                serde_json::json!({ "ok": true, "modules": list })
+            }
+            "set_automatic_add" => {
+                let pkg = v["package_name"].as_str().unwrap_or("");
+                let enabled = v["enabled"].as_bool().unwrap_or(false);
+                let guard = self.inner.lock().unwrap();
+                let ok = guard.db.set_automatic_add(pkg, enabled).unwrap_or(false);
+                serde_json::json!({ "ok": ok })
+            }
+            "clear_logs" => {
+                let verbose = v["verbose"].as_bool().unwrap_or(false);
+                let ok = self.clear_log_file(verbose);
+                serde_json::json!({ "ok": ok })
+            }
+            "dump_hook_debug" => {
+                let path = self.dump_hook_debug_file();
+                serde_json::json!({ "ok": true, "path": path })
+            }
+            "rescan_modules" => {
+                let count = self.rescan_modules();
+                serde_json::json!({ "ok": true, "discovered": count })
+            }
+            _ => serde_json::json!({ "ok": false, "error": "unknown manager op" }),
+        };
+        serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":false}".to_vec())
     }
 
     pub fn handle_ctl(&self, req: CtlRequest) -> CtlResponse {
@@ -730,6 +1002,44 @@ fn encode_jser_pref_map(map: &HashMap<String, Vec<u8>>) -> Option<String> {
     let mut outer = serde_json::Map::new();
     outer.insert("__lspn_jser__".to_string(), serde_json::Value::Object(inner));
     serde_json::to_string(&outer).ok()
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() > 3 && chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn b64_encode(input: &[u8]) -> String {

@@ -10,7 +10,8 @@ public class XSharedPreferences implements SharedPreferences {
     private final File file;
     private final String packageName;
     private final String prefName;
-    private volatile RemotePreferences delegate;
+    private final RemotePreferences delegate;
+    private volatile long lastVersion;
 
     public XSharedPreferences(String packageName) {
         this(packageName, packageName + "_preferences");
@@ -20,14 +21,16 @@ public class XSharedPreferences implements SharedPreferences {
         this.packageName = packageName != null ? packageName : "";
         this.prefName = prefFileName != null ? prefFileName.replace(".xml", "") : "default";
         this.file = new File("/data/user/0/" + this.packageName + "/shared_prefs/" + this.prefName + ".xml");
-        reload();
+        this.delegate = RemotePreferences.get(this.packageName, this.prefName);
+        this.lastVersion = this.delegate.getVersion();
     }
 
     public XSharedPreferences(File prefFile) {
         this.file = prefFile;
         this.packageName = extractPackageName(prefFile);
         this.prefName = prefFile != null ? prefFile.getName().replace(".xml", "") : "default";
-        reload();
+        this.delegate = RemotePreferences.get(this.packageName, this.prefName);
+        this.lastVersion = this.delegate.getVersion();
     }
 
     private static String extractPackageName(File prefFile) {
@@ -47,11 +50,12 @@ public class XSharedPreferences implements SharedPreferences {
     }
 
     public boolean hasFileChanged() {
-        return false;
+        return delegate.getVersion() != lastVersion;
     }
 
     public void reload() {
-        this.delegate = new RemotePreferences(packageName, prefName);
+        delegate.reload();
+        lastVersion = delegate.getVersion();
     }
 
     public boolean makeWorldReadable() { return true; }
@@ -65,6 +69,10 @@ public class XSharedPreferences implements SharedPreferences {
     @Override public boolean getBoolean(String key, boolean defValue) { return delegate.getBoolean(key, defValue); }
     @Override public boolean contains(String key) { return delegate.contains(key); }
     @Override public Editor edit() { return delegate.edit(); }
-    @Override public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {}
-    @Override public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {}
+    @Override public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+        delegate.registerOnSharedPreferenceChangeListener(l);
+    }
+    @Override public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+        delegate.unregisterOnSharedPreferenceChangeListener(l);
+    }
 }

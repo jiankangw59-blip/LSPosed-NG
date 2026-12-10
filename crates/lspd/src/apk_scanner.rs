@@ -19,6 +19,7 @@ pub struct ParsedModuleMeta {
     pub protective_exception_mode: bool,
     pub description: String,
     pub init_classes: Vec<String>,
+    pub native_libs: Vec<String>,
     pub default_scope: Vec<String>,
 }
 
@@ -57,11 +58,14 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
         let init_classes = read_zip_text(&mut zip, "META-INF/xposed/java_init.list")
             .map(|t| parse_lines(&t))
             .unwrap_or_default();
+        let native_libs = read_zip_text(&mut zip, "META-INF/xposed/native_init.list")
+            .map(|t| parse_lines(&t))
+            .unwrap_or_default();
         let default_scope = read_zip_text(&mut zip, "META-INF/xposed/scope.list")
             .map(|t| parse_lines(&t))
             .unwrap_or_default();
 
-        if !init_classes.is_empty() {
+        if !init_classes.is_empty() || !native_libs.is_empty() {
             return Some(ParsedModuleMeta {
                 package_name: package_name.to_string(),
                 apk_path: apk_path.to_string_lossy().into_owned(),
@@ -72,6 +76,7 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
                 protective_exception_mode,
                 description,
                 init_classes,
+                native_libs,
                 default_scope,
             });
         }
@@ -94,6 +99,7 @@ pub fn inspect_module_apk(package_name: &str, apk_path: &Path) -> Option<ParsedM
                 protective_exception_mode: false,
                 description: String::new(),
                 init_classes,
+                native_libs: Vec::new(),
                 default_scope,
             });
         }

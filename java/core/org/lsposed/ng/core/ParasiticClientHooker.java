@@ -1,0 +1,243 @@
+package org.lsposed.ng.core;
+
+import android.app.Activity;
+import android.app.Application;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.res.AssetManager;
+import android.os.IBinder;
+import android.util.Log;
+import dalvik.system.PathClassLoader;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+
+/**
+ * Client-side Parasitic Manager injector running inside `com.android.shell`.
+ *
+ * When `com.android.shell` is launched with `CATEGORY_LAUNCH_MANAGER` / `EXTRA_PARASITIC`:
+ *   1. Fetches `(managerApkPath, ILSPManagerService binder)` from `BridgeHub` in `system_server`
+ *   2. Injects `manager.apk` into `LoadedApk` (`PathClassLoader` + `AssetManager` + `Resources`)
+ *   3. Delivers `ILSPManagerService` binder to `org.lsposed.manager.Constants.setBinder(binder)`
+ *   4. Initializes `org.lsposed.manager.App` and redirects `ActivityClientRecord` to
+ *      `org.lsposed.manager.ui.activity.MainActivity`!
+ *
+ * When `com.android.shell` is launched normally, does NOTHING (zero interference).
+ */
+public final class ParasiticClientHooker {
+    private static final String MANAGER_APP_CLASS = "org.lsposed.manager.App";
+    private static final String MANAGER_CONSTANTS_CLASS = "org.lsposed.manager.Constants";
+    private static final String MANAGER_MAIN_ACTIVITY = "org.lsposed.manager.ui.activity.MainActivity";
+
+    private static volatile boolean sArmed = false;
+    private static volatile boolean sInjected = false;
+    private static volatile ClassLoader sManagerClassLoader = null;
+    private static volatile String sManagerApkPath = null;
+
+    public static void arm() {
+        if (sArmed) return;
+        sArmed = true;
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            for (Method m : atCls.getDeclaredMethods()) {
+                if ("performLaunchActivity".equals(m.getName())) {
+                    HookBridge.registerHook(m, "lspd-ng:parasitic-launch", Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                Object[] args = chain.getArgsArray();
+                                if (args.length >= 1 && args[0] != null) {
+                                    maybeInjectParasiticRecord(chain.getThisObject(), args[0]);
+                                }
+                                return chain.proceed();
+                            });
+                    break;
+                }
+            }
+            // Also hook Instrumentation.newActivity as safety net for classloader resolution
+            for (Method m : Instrumentation.class.getDeclaredMethods()) {
+                if ("newActivity".equals(m.getName()) && m.getParameterCount() == 3
+                        && m.getParameterTypes()[0] == ClassLoader.class) {
+                    HookBridge.registerHook(m, "lspd-ng:parasitic-newact", Integer.MAX_VALUE,
+                            HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                Object[] args = chain.getArgsArray();
+                                String clsName = args.length >= 2 && args[1] instanceof String ? (String) args[1] : null;
+                                Intent intent = args.length >= 3 && args[2] instanceof Intent ? (Intent) args[2] : null;
+                                ClassLoader mgrCl = sManagerClassLoader;
+                                if (mgrCl != null && (MANAGER_MAIN_ACTIVITY.equals(clsName) || isParasiticIntent(intent))) {
+                                    Class<?> actCls = mgrCl.loadClass(MANAGER_MAIN_ACTIVITY);
+                                    return (Activity) actCls.getDeclaredConstructor().newInstance();
+                                }
+                                return chain.proceed();
+                            });
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            IpcBridge.sendLog(5, "LSPosed-NG", "ParasiticClientHooker arm error: " + t);
+        }
+    }
+
+    private static boolean isParasiticIntent(Intent intent) {
+        if (intent == null) return false;
+        try {
+            if (intent.hasCategory(ParasiticManagerHost.CATEGORY_LAUNCH_MANAGER)) return true;
+            if (intent.getBooleanExtra(ParasiticManagerHost.EXTRA_PARASITIC, false)) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void maybeInjectParasiticRecord(Object activityThread, Object record) {
+        try {
+            Class<?> recCls = record.getClass();
+            Field intentField = recCls.getDeclaredField("intent");
+            intentField.setAccessible(true);
+            Intent intent = (Intent) intentField.get(record);
+            if (!isParasiticIntent(intent)) return;
+
+            Field pkgInfoField = recCls.getDeclaredField("packageInfo");
+            pkgInfoField.setAccessible(true);
+            Object loadedApk = pkgInfoField.get(record);
+
+            Field actInfoField = recCls.getDeclaredField("activityInfo");
+            actInfoField.setAccessible(true);
+            ActivityInfo ai = (ActivityInfo) actInfoField.get(record);
+
+            if (!ensureManagerInjected(activityThread, loadedApk)) {
+                return;
+            }
+
+            // Rewrite ActivityClientRecord to launch official MainActivity
+            if (ai != null) {
+                ai.name = MANAGER_MAIN_ACTIVITY;
+                ai.targetActivity = null;
+                ai.theme = 0; // let MainActivity's Compose theme / onApplyThemeResource apply cleanly
+                ai.configChanges = 0xFFFFFFFF;
+                ai.flags |= ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+                if (ai.applicationInfo != null && sManagerApkPath != null) {
+                    ai.applicationInfo.sourceDir = sManagerApkPath;
+                    ai.applicationInfo.publicSourceDir = sManagerApkPath;
+                    ai.applicationInfo.className = MANAGER_APP_CLASS;
+                }
+            }
+            if (intent != null && ai != null) {
+                intent.setClassName(ai.packageName, MANAGER_MAIN_ACTIVITY);
+            }
+        } catch (Throwable t) {
+            IpcBridge.sendLog(6, "LSPosed-NG",
+                    "maybeInjectParasiticRecord error:\n" + Log.getStackTraceString(t));
+        }
+    }
+
+    private static synchronized boolean ensureManagerInjected(Object activityThread, Object loadedApk) {
+        if (sInjected && sManagerClassLoader != null) return true;
+        try {
+            BridgeHub.ParasiticInfo info = BridgeHub.clientGetParasiticInfo();
+            if (info == null || info.managerApkPath == null || info.managerBinder == null) {
+                IpcBridge.sendLog(6, "LSPosed-NG", "ParasiticInfo unavailable from BridgeHub");
+                return false;
+            }
+            File apkFile = new File(info.managerApkPath);
+            if (!apkFile.isFile() || !apkFile.canRead()) {
+                IpcBridge.sendLog(6, "LSPosed-NG", "Staged manager.apk unreadable: " + info.managerApkPath);
+                return false;
+            }
+            sManagerApkPath = info.managerApkPath;
+
+            // Create PathClassLoader for official manager.apk
+            ClassLoader bootParent = ClassLoader.getSystemClassLoader();
+            PathClassLoader mgrCl = new PathClassLoader(sManagerApkPath, null, bootParent);
+            HookBridge.trustClassLoader(mgrCl);
+            sManagerClassLoader = mgrCl;
+
+            // Patch LoadedApk so resources & classloader come from manager.apk
+            if (loadedApk != null) {
+                Class<?> laCls = loadedApk.getClass();
+                setFieldSafe(laCls, loadedApk, "mResDir", sManagerApkPath);
+                setFieldSafe(laCls, loadedApk, "mAppDir", sManagerApkPath);
+                setFieldSafe(laCls, loadedApk, "mClassLoader", mgrCl);
+                setFieldSafe(laCls, loadedApk, "mDefaultClassLoader", mgrCl);
+                setFieldSafe(laCls, loadedApk, "mResources", null);
+
+                try {
+                    Field aiField = laCls.getDeclaredField("mApplicationInfo");
+                    aiField.setAccessible(true);
+                    ApplicationInfo appInfo = (ApplicationInfo) aiField.get(loadedApk);
+                    if (appInfo != null) {
+                        appInfo.sourceDir = sManagerApkPath;
+                        appInfo.publicSourceDir = sManagerApkPath;
+                        appInfo.className = MANAGER_APP_CLASS;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            // Deliver ILSPManagerService binder to official Constants.setBinder(IBinder)
+            Class<?> constantsCls = mgrCl.loadClass(MANAGER_CONSTANTS_CLASS);
+            Method setBinder = constantsCls.getDeclaredMethod("setBinder", IBinder.class);
+            setBinder.setAccessible(true);
+            Object ok = setBinder.invoke(null, info.managerBinder);
+            IpcBridge.sendLog(4, "LSPosed-NG", "Official manager Constants.setBinder returned: " + ok);
+
+            // Ensure manager.apk resources are added to current Application & initialize org.lsposed.manager.App
+            Application existingApp = null;
+            try {
+                existingApp = (Application) activityThread.getClass()
+                        .getDeclaredMethod("getApplication").invoke(activityThread);
+            } catch (Throwable ignored) {
+            }
+            if (existingApp != null) {
+                try {
+                    AssetManager am = existingApp.getAssets();
+                    Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+                    addAssetPath.setAccessible(true);
+                    addAssetPath.invoke(am, sManagerApkPath);
+                } catch (Throwable ignored) {
+                }
+
+                // Instantiate & initialize org.lsposed.manager.App
+                Class<?> appCls = mgrCl.loadClass(MANAGER_APP_CLASS);
+                Application mgrApp = (Application) appCls.getDeclaredConstructor().newInstance();
+                Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+                attach.setAccessible(true);
+                Context baseCtx = existingApp.getBaseContext();
+                if (baseCtx != null) {
+                    // Refresh baseCtx's mResources to pick up manager.apk resources
+                    setFieldSafe(baseCtx.getClass(), baseCtx, "mResources", null);
+                    attach.invoke(mgrApp, baseCtx);
+                }
+                if (loadedApk != null) {
+                    setFieldSafe(loadedApk.getClass(), loadedApk, "mApplication", mgrApp);
+                }
+                setFieldSafe(activityThread.getClass(), activityThread, "mInitialApplication", mgrApp);
+                mgrApp.onCreate();
+                IpcBridge.sendLog(4, "LSPosed-NG", "Initialized official org.lsposed.manager.App inside com.android.shell");
+            }
+
+            sInjected = true;
+            return true;
+        } catch (Throwable t) {
+            IpcBridge.sendLog(6, "LSPosed-NG",
+                    "ensureManagerInjected failed:\n" + Log.getStackTraceString(t));
+            return false;
+        }
+    }
+
+    private static void setFieldSafe(Class<?> cls, Object target, String fieldName, Object value) {
+        Class<?> cur = cls;
+        while (cur != null) {
+            try {
+                Field f = cur.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                f.set(target, value);
+                return;
+            } catch (NoSuchFieldException e) {
+                cur = cur.getSuperclass();
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+    }
+}

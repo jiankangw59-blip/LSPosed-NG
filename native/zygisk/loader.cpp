@@ -255,6 +255,14 @@ void companion_handler(int client_fd) {
         return;
     }
 
+    bool is_sys_server_req = false;
+    if (req_hdr.opcode == LSPN_OP_ZYGISK_CHECK_APP &&
+        req_payload &&
+        req_hdr.payload_len >= sizeof(LspnZygiskCheckReqHeader)) {
+        const auto *chk = reinterpret_cast<const LspnZygiskCheckReqHeader *>(req_payload);
+        is_sys_server_req = (chk->is_system_server != 0);
+    }
+
     int send_rc = lspn_send_frame(
         daemon_fd, req_hdr.opcode, req_payload, req_hdr.payload_len, req_fds, req_fd_count);
     free(req_payload);
@@ -272,6 +280,16 @@ void companion_handler(int client_fd) {
 
     int rrc = lspn_recv_frame(daemon_fd, &rep_hdr, &rep_payload, rep_fds, LSPN_MAX_FDS, &rep_fd_count);
     if (rrc == 0) {
+        // For system_server, attach a fresh persistent root-authenticated UDS FD to Rust `lspd`
+        // so `system_server` (UID 1000) can perform bidirectional RPC & FD passing with ZERO
+        // `/data/adb` traversal or SELinux denials!
+        int sys_persist_fd = -1;
+        if (is_sys_server_req && rep_fd_count < LSPN_MAX_FDS) {
+            sys_persist_fd = lspn_uds_connect(LSPN_DEFAULT_SOCKET);
+            if (sys_persist_fd >= 0) {
+                rep_fds[rep_fd_count++] = sys_persist_fd;
+            }
+        }
         int src = lspn_send_frame(
             client_fd, rep_hdr.opcode, rep_payload, rep_hdr.payload_len, rep_fds, rep_fd_count);
         if (src != 0) {
