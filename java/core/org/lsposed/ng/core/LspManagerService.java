@@ -84,6 +84,7 @@ public final class LspManagerService extends Binder {
 
     private List<int[]> getAndroidUsers() {
         List<int[]> ids = new ArrayList<>();
+        long ident = Binder.clearCallingIdentity();
         try {
             Object um = getSystemServiceBinder("user", "android.os.IUserManager$Stub");
             if (um != null) {
@@ -106,6 +107,8 @@ public final class LspManagerService extends Binder {
                 }
             }
         } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
         if (ids.isEmpty()) {
             ids.add(new int[]{0});
@@ -115,6 +118,7 @@ public final class LspManagerService extends Binder {
 
     private List<Object[]> getAndroidUsersWithNames() {
         List<Object[]> out = new ArrayList<>();
+        long ident = Binder.clearCallingIdentity();
         try {
             Object um = getSystemServiceBinder("user", "android.os.IUserManager$Stub");
             if (um != null) {
@@ -138,6 +142,8 @@ public final class LspManagerService extends Binder {
                 }
             }
         } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
         if (out.isEmpty()) {
             out.add(new Object[]{0, "System"});
@@ -146,6 +152,8 @@ public final class LspManagerService extends Binder {
     }
 
     private PackageInfo getPackageInfoCompat(String pkg, int flags, int userId) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        long ident = Binder.clearCallingIdentity();
         try {
             Object ipm = getSystemServiceBinder("package", "android.content.pm.IPackageManager$Stub");
             if (ipm == null) return null;
@@ -158,11 +166,23 @@ public final class LspManagerService extends Binder {
             return (PackageInfo) m.invoke(ipm, pkg, flags, userId);
         } catch (Throwable ignored) {
             return null;
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
+    }
+
+    private PackageInfo resolveModulePackageInfo(String pkg, int requestedUserId) {
+        int flags = PackageManager.GET_META_DATA | 0x00002000;
+        PackageInfo pi = getPackageInfoCompat(pkg, flags, requestedUserId);
+        if (pi == null && requestedUserId != 0) {
+            pi = getPackageInfoCompat(pkg, flags, 0);
+        }
+        return pi;
     }
 
     @SuppressWarnings("unchecked")
     private List<PackageInfo> getInstalledPackagesForUser(int flags, int userId) {
+        long ident = Binder.clearCallingIdentity();
         try {
             Object ipm = getSystemServiceBinder("package", "android.content.pm.IPackageManager$Stub");
             if (ipm == null) return Collections.emptyList();
@@ -180,12 +200,15 @@ public final class LspManagerService extends Binder {
                 return list != null ? list : Collections.emptyList();
             }
         } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
         return Collections.emptyList();
     }
 
     @SuppressWarnings("unchecked")
     private List<ResolveInfo> queryIntentActivitiesCompat(Intent intent, int flags, int userId) {
+        long ident = Binder.clearCallingIdentity();
         try {
             Object ipm = getSystemServiceBinder("package", "android.content.pm.IPackageManager$Stub");
             if (ipm == null || intent == null) return Collections.emptyList();
@@ -203,6 +226,8 @@ public final class LspManagerService extends Binder {
                 return list != null ? list : Collections.emptyList();
             }
         } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
         }
         return Collections.emptyList();
     }
@@ -262,16 +287,16 @@ public final class LspManagerService extends Binder {
      * Writes a single `org.lsposed.lspd.models.ModuleInfo` via `Parcel.writeParcelable` wire format
      * (class name string `"org.lsposed.lspd.models.ModuleInfo"` + exact 11 fields matching `manager.apk`).
      */
-    private void writeModuleInfoParcelable(Parcel dest, JSONObject m, int requestedUserId) {
+    private void writeModuleInfoParcelable(Parcel dest, JSONObject m, PackageInfo pi) {
         dest.writeString(MODULE_INFO_CLASS);
-        writeModuleInfoBody(dest, m, requestedUserId);
+        writeModuleInfoBody(dest, m, pi);
     }
 
     /**
      * Writes the raw 11 fields of `org.lsposed.lspd.models.ModuleInfo` (used directly by
      * `CREATOR.createFromParcel` in `getModule` tx55, and after the class name in `ParcelableListSlice` tx54).
      */
-    private void writeModuleInfoBody(Parcel dest, JSONObject m, int requestedUserId) {
+    private void writeModuleInfoBody(Parcel dest, JSONObject m, PackageInfo pi) {
         String pkg = m.optString("package_name", "");
         String desc = m.optString("description", "");
         int minApi = m.optInt("min_api_version", 82);
@@ -279,10 +304,6 @@ public final class LspManagerService extends Binder {
         boolean staticScope = m.optBoolean("static_scope", false);
         boolean supportsHotReload = m.optBoolean("supports_hot_reload", false);
 
-        PackageInfo pi = getPackageInfoCompat(pkg, PackageManager.GET_META_DATA | 0x00002000, requestedUserId);
-        if (pi == null && requestedUserId != 0) {
-            pi = getPackageInfoCompat(pkg, PackageManager.GET_META_DATA | 0x00002000, 0);
-        }
         int uid = (pi != null && pi.applicationInfo != null) ? pi.applicationInfo.uid : 0;
         if (desc.isEmpty() && pi != null && pi.applicationInfo != null && pi.applicationInfo.metaData != null) {
             Object d = pi.applicationInfo.metaData.get("xposeddescription");
@@ -523,8 +544,8 @@ public final class LspManagerService extends Binder {
                     List<ParcelableWriter> writers = new ArrayList<>();
                     for (int[] u : getAndroidUsers()) {
                         for (PackageInfo pi : getInstalledPackagesForUser(pkgFlags, u[0])) {
-                            if (pi == null) continue;
-                            if (filterNoProcess && pi.applicationInfo != null && pi.applicationInfo.processName == null) {
+                            if (pi == null || pi.applicationInfo == null) continue;
+                            if (filterNoProcess && pi.applicationInfo.processName == null) {
                                 continue;
                             }
                             final PackageInfo item = pi;
@@ -897,9 +918,10 @@ public final class LspManagerService extends Binder {
                     if (mods != null) {
                         for (int i = 0; i < mods.length(); i++) {
                             final JSONObject m = mods.optJSONObject(i);
-                            if (m != null) {
-                                writers.add(d -> writeModuleInfoParcelable(d, m, userId));
-                            }
+                            if (m == null) continue;
+                            final PackageInfo pi = resolveModulePackageInfo(m.optString("package_name", ""), userId);
+                            if (pi == null || pi.applicationInfo == null) continue;
+                            writers.add(d -> writeModuleInfoParcelable(d, m, pi));
                         }
                     }
                     reply.writeNoException();
@@ -921,10 +943,11 @@ public final class LspManagerService extends Binder {
                             }
                         }
                     }
+                    PackageInfo pi = found != null ? resolveModulePackageInfo(pkg, userId) : null;
                     reply.writeNoException();
-                    if (found != null) {
+                    if (found != null && pi != null && pi.applicationInfo != null) {
                         reply.writeInt(1);
-                        writeModuleInfoBody(reply, found, userId);
+                        writeModuleInfoBody(reply, found, pi);
                     } else {
                         reply.writeInt(0);
                     }
