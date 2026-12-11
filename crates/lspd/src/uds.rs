@@ -303,6 +303,7 @@ mod unix_impl {
                             let path = state.remote_files_dir(module_pkg).join(name);
                             match File::open(&path) {
                                 Ok(file) => {
+                                    crate::state::label_lsposed_file_fd(file.as_raw_fd());
                                     let _ = send_frame(
                                         fd,
                                         OpCode::CtlResponse,
@@ -341,6 +342,7 @@ mod unix_impl {
                                 .open(&path)
                             {
                                 Ok(file) => {
+                                    crate::state::label_lsposed_file_fd(file.as_raw_fd());
                                     let _ = send_frame(
                                         fd,
                                         OpCode::CtlResponse,
@@ -390,6 +392,7 @@ mod unix_impl {
                         .open(&path)
                     {
                         Ok(file) => {
+                            crate::state::label_lsposed_file_fd(file.as_raw_fd());
                             let _ = send_frame(
                                 fd,
                                 OpCode::CtlResponse,

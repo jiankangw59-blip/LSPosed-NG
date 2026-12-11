@@ -395,10 +395,18 @@ impl DaemonState {
 
             let (mut prefs, live_overrides) =
                 collect_module_prefs(&row.module_pkg_name, user_id, misc_path.as_deref());
+            let mut db_groups = std::collections::HashSet::new();
             if let Some(db_prefs) = sqlite_prefs.remove(&row.module_pkg_name) {
+                for p in &db_prefs {
+                    db_groups.insert(p.group_name.clone());
+                }
                 prefs.extend(db_prefs);
             }
-            prefs.extend(live_overrides);
+            for ov in live_overrides {
+                if !db_groups.contains(&ov.group_name) {
+                    prefs.push(ov);
+                }
+            }
             if row.module_pkg_name == req.package_name {
                 if let Some(ref scope_str) = self_scope_list {
                     prefs.push(PreloadedPrefBlob {
@@ -544,6 +552,7 @@ impl DaemonState {
         }
         let dir = self.data_dir.join("remote").join(safe).join("files");
         let _ = std::fs::create_dir_all(&dir);
+        label_lsposed_file_path(&dir);
         dir
     }
 
@@ -575,6 +584,7 @@ impl DaemonState {
     pub fn log_file_path(&self, verbose: bool) -> PathBuf {
         let dir = self.data_dir.join("log");
         let _ = std::fs::create_dir_all(&dir);
+        label_lsposed_file_path(&dir);
         if verbose {
             dir.join("verbose_ng.log")
         } else {
@@ -1127,18 +1137,60 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Label a file or directory with `u:object_r:lsposed_file:s0` (`mlstrustedobject` in `sepolicy.rule`)
+/// so Binder FD handoffs (`openRemoteFile`, `LogsOpenFd`) pass enforcing SELinux across all app domains.
+#[cfg(target_os = "android")]
+pub fn label_lsposed_file_path(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    const ATTR: &[u8] = b"security.selinux\0";
+    const CTX: &[u8] = b"u:object_r:lsposed_file:s0\0";
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    bytes.push(0);
+    unsafe {
+        libc::setxattr(
+            bytes.as_ptr() as *const libc::c_char,
+            ATTR.as_ptr() as *const libc::c_char,
+            CTX.as_ptr() as *const libc::c_void,
+            CTX.len(),
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn label_lsposed_file_path(_path: &Path) {}
+
+#[cfg(target_os = "android")]
+pub fn label_lsposed_file_fd(fd: std::os::unix::io::RawFd) {
+    const ATTR: &[u8] = b"security.selinux\0";
+    const CTX: &[u8] = b"u:object_r:lsposed_file:s0\0";
+    unsafe {
+        libc::fsetxattr(
+            fd,
+            ATTR.as_ptr() as *const libc::c_char,
+            CTX.as_ptr() as *const libc::c_void,
+            CTX.len(),
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn label_lsposed_file_fd(_fd: i32) {}
+
 /// Collect all Android `shared_prefs/*.xml` files for `module_pkg` as root:
-///   Returns `(base_xml_prefs, live_override_xml_prefs)` where `live_override_xml_prefs`
-///   (`__lspn_rp_<group>.xml` written by `SelfXposedService`) are applied AFTER SQLite
-///   `module_configs` so user edits inside module UI apps take effect immediately!
+///   - When the same `group_name` exists in both `{misc_path}/prefs/{pkg}` and
+///     `/data/user/{uid}/{pkg}/shared_prefs`, always picks the NEWEST file by `mtime`
+///     so newly saved settings in legacy API 82/93 modules never get shadowed by old copies.
+///   - Returns `(base_xml_prefs, live_override_xml_prefs)` where `live_override_xml_prefs`
+///     (`__lspn_rp_<group>.xml`) are only used as fallback if SQLite `module_configs` has no entry.
 fn collect_module_prefs(
     module_pkg: &str,
     user_id: i32,
     misc_path: Option<&str>,
 ) -> (Vec<PreloadedPrefBlob>, Vec<PreloadedPrefBlob>) {
-    let mut out = Vec::new();
-    let mut overrides = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut best_base: HashMap<String, (SystemTime, String)> = HashMap::new();
+    let mut best_override: HashMap<String, (SystemTime, String)> = HashMap::new();
     let mut dirs = Vec::with_capacity(4);
     if let Some(mp) = misc_path {
         dirs.push(format!("{mp}/prefs/{module_pkg}"));
@@ -1161,34 +1213,49 @@ fn collect_module_prefs(
             if !fname.ends_with(".xml") {
                 continue;
             }
-            if let Ok(meta) = path.metadata() {
-                if meta.len() > 512 * 1024 {
-                    continue;
+            let mtime = match path.metadata() {
+                Ok(meta) => {
+                    if meta.len() > 512 * 1024 {
+                        continue;
+                    }
+                    meta.modified().unwrap_or(UNIX_EPOCH)
                 }
-            }
+                Err(_) => UNIX_EPOCH,
+            };
             let raw_group = fname.trim_end_matches(".xml");
             if let Some(ov_group) = raw_group.strip_prefix("__lspn_rp_") {
                 let decoded_group = ov_group.replace("__SLASH__", "/").replace("__BSLASH__", "\\");
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    overrides.push(PreloadedPrefBlob {
-                        group_name: decoded_group,
-                        content,
-                    });
+                let replace = best_override
+                    .get(&decoded_group)
+                    .map(|(prev_t, _)| mtime >= *prev_t)
+                    .unwrap_or(true);
+                if replace {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        best_override.insert(decoded_group, (mtime, content));
+                    }
                 }
                 continue;
             }
             let group = raw_group.to_string();
-            if !seen.insert(group.clone()) {
-                continue;
-            }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                out.push(PreloadedPrefBlob {
-                    group_name: group,
-                    content,
-                });
+            let replace = best_base
+                .get(&group)
+                .map(|(prev_t, _)| mtime > *prev_t)
+                .unwrap_or(true);
+            if replace {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    best_base.insert(group, (mtime, content));
+                }
             }
         }
     }
+    let out = best_base
+        .into_iter()
+        .map(|(group_name, (_, content))| PreloadedPrefBlob { group_name, content })
+        .collect();
+    let overrides = best_override
+        .into_iter()
+        .map(|(group_name, (_, content))| PreloadedPrefBlob { group_name, content })
+        .collect();
     (out, overrides)
 }
 
