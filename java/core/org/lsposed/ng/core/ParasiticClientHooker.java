@@ -31,6 +31,10 @@ public final class ParasiticClientHooker {
     private static final String MANAGER_APP_CLASS = "org.lsposed.manager.App";
     private static final String MANAGER_CONSTANTS_CLASS = "org.lsposed.manager.Constants";
     private static final String MANAGER_MAIN_ACTIVITY = "org.lsposed.manager.ui.activity.MainActivity";
+    // ApplicationInfo.PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE (1 << 5)
+    private static final int PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE = 1 << 5;
+    // Context.CONTEXT_DEVICE_PROTECTED_STORAGE (0x00000008)
+    private static final int CONTEXT_DEVICE_PROTECTED_STORAGE = 0x00000008;
 
     private static volatile boolean sArmed = false;
     private static volatile boolean sInjected = false;
@@ -116,10 +120,12 @@ public final class ParasiticClientHooker {
                 ai.theme = 0; // let MainActivity's Compose theme / onApplyThemeResource apply cleanly
                 ai.configChanges = 0xFFFFFFFF;
                 ai.flags |= ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+                ai.directBootAware = false;
                 if (ai.applicationInfo != null && sManagerApkPath != null) {
                     ai.applicationInfo.sourceDir = sManagerApkPath;
                     ai.applicationInfo.publicSourceDir = sManagerApkPath;
                     ai.applicationInfo.className = MANAGER_APP_CLASS;
+                    clearDefaultToDeviceProtectedStorage(ai.applicationInfo);
                 }
             }
             if (intent != null && ai != null) {
@@ -169,6 +175,7 @@ public final class ParasiticClientHooker {
                         appInfo.sourceDir = sManagerApkPath;
                         appInfo.publicSourceDir = sManagerApkPath;
                         appInfo.className = MANAGER_APP_CLASS;
+                        clearDefaultToDeviceProtectedStorage(appInfo);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -218,13 +225,41 @@ public final class ParasiticClientHooker {
                     }
                 }
 
+                // Switch from com.android.shell's device-protected storage context to
+                // credential-protected storage (/data/user/0/com.android.shell) so WebView
+                // in the Repository detail screen never throws
+                // "WebView cannot be used with device protected storage"!
+                Context mgrBaseCtx = baseCtx;
+                if (baseCtx != null) {
+                    if (baseCtx.isDeviceProtectedStorage()) {
+                        try {
+                            Context credCtx = baseCtx.createCredentialProtectedStorageContext();
+                            if (credCtx != null) {
+                                mgrBaseCtx = credCtx;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    clearContextDeviceProtectedFlag(baseCtx);
+                    clearContextDeviceProtectedFlag(mgrBaseCtx);
+                    if (mgrBaseCtx != baseCtx && baseCtx.getResources() != null) {
+                        setFieldSafe(mgrBaseCtx.getClass(), mgrBaseCtx, "mResources", baseCtx.getResources());
+                    }
+                }
+
                 // Instantiate & initialize org.lsposed.manager.App
                 Class<?> appCls = mgrCl.loadClass(MANAGER_APP_CLASS);
                 Application mgrApp = (Application) appCls.getDeclaredConstructor().newInstance();
                 Method attach = Application.class.getDeclaredMethod("attach", Context.class);
                 attach.setAccessible(true);
-                if (baseCtx != null) {
-                    attach.invoke(mgrApp, baseCtx);
+                if (mgrBaseCtx != null) {
+                    try {
+                        Method setOuter = mgrBaseCtx.getClass().getDeclaredMethod("setOuterContext", Context.class);
+                        setOuter.setAccessible(true);
+                        setOuter.invoke(mgrBaseCtx, mgrApp);
+                    } catch (Throwable ignored) {
+                    }
+                    attach.invoke(mgrApp, mgrBaseCtx);
                 }
                 if (loadedApk != null) {
                     setFieldSafe(loadedApk.getClass(), loadedApk, "mApplication", mgrApp);
@@ -240,6 +275,37 @@ public final class ParasiticClientHooker {
             IpcBridge.sendLog(6, "LSPosed-NG",
                     "ensureManagerInjected failed:\n" + Log.getStackTraceString(t));
             return false;
+        }
+    }
+
+    private static void clearDefaultToDeviceProtectedStorage(ApplicationInfo appInfo) {
+        if (appInfo == null) return;
+        try {
+            Field pf = ApplicationInfo.class.getDeclaredField("privateFlags");
+            pf.setAccessible(true);
+            int cur = pf.getInt(appInfo);
+            pf.setInt(appInfo, cur & ~PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void clearContextDeviceProtectedFlag(Context ctx) {
+        if (ctx == null) return;
+        Class<?> cur = ctx.getClass();
+        while (cur != null) {
+            try {
+                Field f = cur.getDeclaredField("mFlags");
+                f.setAccessible(true);
+                int flags = f.getInt(ctx);
+                if ((flags & CONTEXT_DEVICE_PROTECTED_STORAGE) != 0) {
+                    f.setInt(ctx, flags & ~CONTEXT_DEVICE_PROTECTED_STORAGE);
+                }
+                return;
+            } catch (NoSuchFieldException e) {
+                cur = cur.getSuperclass();
+            } catch (Throwable ignored) {
+                return;
+            }
         }
     }
 
