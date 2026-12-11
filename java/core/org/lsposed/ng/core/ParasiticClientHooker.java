@@ -233,7 +233,8 @@ public final class ParasiticClientHooker {
                 if (baseCtx != null) {
                     if (baseCtx.isDeviceProtectedStorage()) {
                         try {
-                            Context credCtx = baseCtx.createCredentialProtectedStorageContext();
+                            Method createCred = Context.class.getMethod("createCredentialProtectedStorageContext");
+                            Context credCtx = (Context) createCred.invoke(baseCtx);
                             if (credCtx != null) {
                                 mgrBaseCtx = credCtx;
                             }
