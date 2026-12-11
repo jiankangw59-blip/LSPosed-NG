@@ -104,6 +104,9 @@ public final class ParasiticClientHooker {
             Field pkgInfoField = recCls.getDeclaredField("packageInfo");
             pkgInfoField.setAccessible(true);
             Object loadedApk = pkgInfoField.get(record);
+            if (loadedApk == null) {
+                loadedApk = resolveHostLoadedApk(activityThread);
+            }
 
             Field actInfoField = recCls.getDeclaredField("activityInfo");
             actInfoField.setAccessible(true);
@@ -137,6 +140,46 @@ public final class ParasiticClientHooker {
         }
     }
 
+    private static Object resolveHostLoadedApk(Object activityThread) {
+        if (activityThread == null) return null;
+        try {
+            Field boundField = activityThread.getClass().getDeclaredField("mBoundApplication");
+            boundField.setAccessible(true);
+            Object boundApp = boundField.get(activityThread);
+            if (boundApp != null) {
+                try {
+                    Field aiField = boundApp.getClass().getDeclaredField("appInfo");
+                    aiField.setAccessible(true);
+                    ApplicationInfo boundAi = (ApplicationInfo) aiField.get(boundApp);
+                    clearDefaultToDeviceProtectedStorage(boundAi);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Field infoField = boundApp.getClass().getDeclaredField("info");
+                    infoField.setAccessible(true);
+                    Object info = infoField.get(boundApp);
+                    if (info != null) return info;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Field pkgsField = activityThread.getClass().getDeclaredField("mPackages");
+            pkgsField.setAccessible(true);
+            Object map = pkgsField.get(activityThread);
+            if (map instanceof java.util.Map<?, ?>) {
+                Object ref = ((java.util.Map<?, ?>) map).get(ParasiticManagerHost.PARASITIC_HOST_PKG);
+                if (ref instanceof java.lang.ref.Reference<?>) {
+                    Object loaded = ((java.lang.ref.Reference<?>) ref).get();
+                    if (loaded != null) return loaded;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static synchronized boolean ensureManagerInjected(Object activityThread, Object loadedApk) {
         if (sInjected && sManagerClassLoader != null) return true;
         try {
@@ -158,9 +201,16 @@ public final class ParasiticClientHooker {
             HookBridge.trustClassLoader(mgrCl);
             sManagerClassLoader = mgrCl;
 
-            // Patch LoadedApk so resources & classloader come from manager.apk
+            // Patch LoadedApk so resources, classloader, and credential-protected storage come from manager.apk
+            android.content.res.Resources savedOldRes = null;
             if (loadedApk != null) {
                 Class<?> laCls = loadedApk.getClass();
+                try {
+                    Field resField = laCls.getDeclaredField("mResources");
+                    resField.setAccessible(true);
+                    savedOldRes = (android.content.res.Resources) resField.get(loadedApk);
+                } catch (Throwable ignored) {
+                }
                 setFieldSafe(laCls, loadedApk, "mResDir", sManagerApkPath);
                 setFieldSafe(laCls, loadedApk, "mAppDir", sManagerApkPath);
                 setFieldSafe(laCls, loadedApk, "mClassLoader", mgrCl);
@@ -219,8 +269,15 @@ public final class ParasiticClientHooker {
                             if (freshRes != null) {
                                 addAssetPathSafe(freshRes.getAssets(), sManagerApkPath);
                                 setFieldSafe(baseCtx.getClass(), baseCtx, "mResources", freshRes);
+                            } else if (savedOldRes != null) {
+                                addAssetPathSafe(savedOldRes.getAssets(), sManagerApkPath);
+                                setFieldSafe(loadedApk.getClass(), loadedApk, "mResources", savedOldRes);
                             }
                         } catch (Throwable ignored) {
+                            if (savedOldRes != null) {
+                                addAssetPathSafe(savedOldRes.getAssets(), sManagerApkPath);
+                                setFieldSafe(loadedApk.getClass(), loadedApk, "mResources", savedOldRes);
+                            }
                         }
                     }
                 }
@@ -266,8 +323,24 @@ public final class ParasiticClientHooker {
                     setFieldSafe(loadedApk.getClass(), loadedApk, "mApplication", mgrApp);
                 }
                 setFieldSafe(activityThread.getClass(), activityThread, "mInitialApplication", mgrApp);
+                try {
+                    Field allAppsField = activityThread.getClass().getDeclaredField("mAllApplications");
+                    allAppsField.setAccessible(true);
+                    Object listObj = allAppsField.get(activityThread);
+                    if (listObj instanceof java.util.List<?>) {
+                        @SuppressWarnings("unchecked")
+                        java.util.List<Application> apps = (java.util.List<Application>) listObj;
+                        apps.remove(existingApp);
+                        if (!apps.contains(mgrApp)) {
+                            apps.add(mgrApp);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
                 mgrApp.onCreate();
-                IpcBridge.sendLog(4, "LSPosed-NG", "Initialized official org.lsposed.manager.App inside com.android.shell");
+                IpcBridge.sendLog(4, "LSPosed-NG",
+                        "Initialized official org.lsposed.manager.App inside com.android.shell (loadedApk="
+                                + (loadedApk != null) + ", appDE=" + mgrApp.isDeviceProtectedStorage() + ")");
             }
 
             sInjected = true;
