@@ -31,10 +31,11 @@ public final class ParasiticClientHooker {
     private static final String MANAGER_APP_CLASS = "org.lsposed.manager.App";
     private static final String MANAGER_CONSTANTS_CLASS = "org.lsposed.manager.Constants";
     private static final String MANAGER_MAIN_ACTIVITY = "org.lsposed.manager.ui.activity.MainActivity";
-    // ApplicationInfo.PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE (1 << 5)
-    private static final int PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE = 1 << 5;
-    // Context.CONTEXT_DEVICE_PROTECTED_STORAGE (0x00000008)
-    private static final int CONTEXT_DEVICE_PROTECTED_STORAGE = 0x00000008;
+    // Dynamically resolved from framework (fallbacks match AOSP API 24-36)
+    private static final int PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE = resolveStaticInt(
+            ApplicationInfo.class, "PRIVATE_FLAG_DEFAULT_TO_DEVICE_PROTECTED_STORAGE", 1 << 5);
+    private static final int CONTEXT_DEVICE_PROTECTED_STORAGE = resolveStaticInt(
+            Context.class, "CONTEXT_DEVICE_PROTECTED_STORAGE", 0x00000008);
 
     private static volatile boolean sArmed = false;
     private static volatile boolean sInjected = false;
@@ -77,6 +78,59 @@ public final class ParasiticClientHooker {
                             });
                     break;
                 }
+            }
+            // Hook ContextImpl.isDeviceProtectedStorage so when parasitic manager is active inside
+            // com.android.shell, ALL contexts (Activity, Application, WebView, createPackageContext)
+            // cleanly use credential-protected storage (/data/user/0/com.android.shell) and WebView
+            // in Repository detail pages never throws "WebView cannot be used with device protected storage"!
+            try {
+                Class<?> ctxImplCls = Class.forName("android.app.ContextImpl");
+                Method isDeMethod = ctxImplCls.getDeclaredMethod("isDeviceProtectedStorage");
+                HookBridge.registerHook(isDeMethod, "lspd-ng:parasitic-ctx-de", Integer.MAX_VALUE,
+                        HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                            if (sInjected) {
+                                Object ctx = chain.getThisObject();
+                                if (ctx instanceof Context) {
+                                    clearContextDeviceProtectedFlag((Context) ctx);
+                                }
+                                return Boolean.FALSE;
+                            }
+                            return chain.proceed();
+                        });
+                for (Method m : ctxImplCls.getDeclaredMethods()) {
+                    if ("createActivityContext".equals(m.getName()) || "createAppContext".equals(m.getName())) {
+                        HookBridge.registerHook(m, "lspd-ng:parasitic-ctx-create", Integer.MAX_VALUE,
+                                HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                    Object res = chain.proceed();
+                                    if (sInjected && res instanceof Context) {
+                                        clearContextDeviceProtectedFlag((Context) res);
+                                    }
+                                    return res;
+                                });
+                    }
+                }
+            } catch (Throwable t) {
+                IpcBridge.sendLog(5, "LSPosed-NG", "Parasitic ContextImpl.isDeviceProtectedStorage hook skipped: " + t);
+            }
+            // Also hook Activity.attach to clear DE flag on Activity's base ContextImpl before onCreate
+            try {
+                for (Method m : Activity.class.getDeclaredMethods()) {
+                    if ("attach".equals(m.getName()) && m.getParameterCount() >= 1
+                            && m.getParameterTypes()[0] == Context.class) {
+                        HookBridge.registerHook(m, "lspd-ng:parasitic-act-attach", Integer.MAX_VALUE,
+                                HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                    if (sInjected) {
+                                        Object[] args = chain.getArgsArray();
+                                        if (args.length >= 1 && args[0] instanceof Context) {
+                                            clearContextDeviceProtectedFlag((Context) args[0]);
+                                        }
+                                    }
+                                    return chain.proceed();
+                                });
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         } catch (Throwable t) {
             IpcBridge.sendLog(5, "LSPosed-NG", "ParasiticClientHooker arm error: " + t);
@@ -195,9 +249,22 @@ public final class ParasiticClientHooker {
             }
             sManagerApkPath = info.managerApkPath;
 
-            // Create PathClassLoader for official manager.apk
-            ClassLoader bootParent = ClassLoader.getSystemClassLoader();
-            PathClassLoader mgrCl = new PathClassLoader(sManagerApkPath, null, bootParent);
+            // Create PathClassLoader for official manager.apk chained onto com.android.shell's
+            // original ClassLoader so host system components (e.g. com.android.shell.HeapDumpReceiver)
+            // still resolve cleanly without ClassNotFoundException!
+            ClassLoader hostParent = ClassLoader.getSystemClassLoader();
+            if (loadedApk != null) {
+                try {
+                    Field clField = loadedApk.getClass().getDeclaredField("mClassLoader");
+                    clField.setAccessible(true);
+                    Object origCl = clField.get(loadedApk);
+                    if (origCl instanceof ClassLoader) {
+                        hostParent = (ClassLoader) origCl;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            PathClassLoader mgrCl = new PathClassLoader(sManagerApkPath, null, hostParent);
             HookBridge.trustClassLoader(mgrCl);
             sManagerClassLoader = mgrCl;
 
@@ -349,6 +416,16 @@ public final class ParasiticClientHooker {
             IpcBridge.sendLog(6, "LSPosed-NG",
                     "ensureManagerInjected failed:\n" + Log.getStackTraceString(t));
             return false;
+        }
+    }
+
+    private static int resolveStaticInt(Class<?> cls, String fieldName, int fallback) {
+        try {
+            Field f = cls.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getInt(null);
+        } catch (Throwable ignored) {
+            return fallback;
         }
     }
 
