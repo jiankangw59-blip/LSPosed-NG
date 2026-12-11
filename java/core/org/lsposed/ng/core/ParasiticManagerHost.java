@@ -9,24 +9,30 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.UserHandle;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
  * `system_server`-side host for the official Parasitic Manager (`manager.apk`).
  *
- * Responsibilities:
+ * Full official LSPosed (`ParasiticManagerSystemHooker`) parity:
  *   1. Publishes `LspManagerService` (`org.lsposed.lspd.ILSPManagerService`) to `BridgeHub`
- *   2. Intercepts dialer secret code `*#*#5776733#*#*` (`android.telephony.action.SECRET_CODE`)
- *      and KernelSU/Magisk `action.sh` broadcasts to open the Parasitic Manager
- *   3. Posts & manages the persistent LSPosed Status Notification (tapping opens Manager!)
- *   4. Launches `com.android.shell/.BugreportWarningActivity` tagged with `LAUNCH_MANAGER`
+ *   2. Hooks `ActivityTaskSupervisor.resolveActivity` to redirect `CATEGORY_LAUNCH_MANAGER`
+ *      intents into a dedicated `org.lsposed.manager` process (UID 2000) with standard theme
+ *      and clean Recents flags — leaving stock `com.android.shell` 100% untouched
+ *   3. Suppresses Android 12+ `StartingSurfaceController` / legacy `ActivityRecord` splash
+ *      screens for `org.lsposed.manager`
+ *   4. Intercepts dialer secret code `*#*#5776733#*#*` and KernelSU/Magisk `action.sh`
+ *      broadcasts and manages the persistent LSPosed Status Notification
  */
 public final class ParasiticManagerHost {
+    public static final String PARASITIC_MANAGER_PROCESS = "org.lsposed.manager";
     public static final String CATEGORY_LAUNCH_MANAGER = "org.lsposed.manager.LAUNCH_MANAGER";
     public static final String EXTRA_PARASITIC = "lspd_ng_parasitic";
     public static final String ACTION_OPEN_MANAGER = "org.lsposed.ng.ACTION_OPEN_MANAGER";
@@ -51,6 +57,9 @@ public final class ParasiticManagerHost {
         BridgeHub.setManagerServiceBinder(sManagerService);
         BridgeHub.setManagerApkPath(STAGED_MANAGER_APK);
 
+        hookActivityResolution(sysCl);
+        hookSplashScreenSuppression(sysCl);
+
         try {
             Class<?> amsCls = sysCl.loadClass("com.android.server.am.ActivityManagerService");
             for (Method m : amsCls.getDeclaredMethods()) {
@@ -70,6 +79,131 @@ public final class ParasiticManagerHost {
         }
     }
 
+    /**
+     * Exact official LSPosed parity (`ParasiticManagerSystemHooker.hookActivityResolution`):
+     * Intercepts `ActivityTaskSupervisor.resolveActivity` for `CATEGORY_LAUNCH_MANAGER` and
+     * returns a cloned `ActivityInfo` with `processName = "org.lsposed.manager"`, standard
+     * `Theme_DeviceDefault_Settings`, and cleared `FLAG_EXCLUDE_FROM_RECENTS |
+     * FLAG_FINISH_ON_CLOSE_SYSTEM_DIALOGS` flags.
+     */
+    private static void hookActivityResolution(ClassLoader sysCl) {
+        try {
+            Class<?> supervisorCls = null;
+            String[] candidates = {
+                "com.android.server.wm.ActivityTaskSupervisor",
+                "com.android.server.wm.ActivityStackSupervisor",
+                "com.android.server.am.ActivityStackSupervisor"
+            };
+            for (String name : candidates) {
+                try {
+                    supervisorCls = Class.forName(name, false, sysCl);
+                    break;
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
+            if (supervisorCls == null) {
+                IpcBridge.sendLog(5, "LSPosed-NG", "ActivityTaskSupervisor not found for parasitic redirection");
+                return;
+            }
+            int hooked = 0;
+            for (Method m : supervisorCls.getDeclaredMethods()) {
+                if (!"resolveActivity".equals(m.getName())) continue;
+                HookBridge.registerHook(m, "lspd-ng:parasitic-resolve", Integer.MAX_VALUE,
+                        HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                            Object result = chain.proceed();
+                            Object[] args = chain.getArgsArray();
+                            if (args.length == 0 || !(args[0] instanceof Intent)) {
+                                return result;
+                            }
+                            Intent intent = (Intent) args[0];
+                            if (!intent.hasCategory(CATEGORY_LAUNCH_MANAGER)) {
+                                return result;
+                            }
+                            if (!(result instanceof ActivityInfo)) {
+                                return result;
+                            }
+                            ActivityInfo orig = (ActivityInfo) result;
+                            if (!PARASITIC_HOST_PKG.equals(orig.packageName)) {
+                                return result;
+                            }
+                            ActivityInfo redirected = new ActivityInfo(orig);
+                            redirected.processName = PARASITIC_MANAGER_PROCESS;
+                            redirected.theme = android.R.style.Theme_DeviceDefault_Settings;
+                            redirected.flags &= ~(ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS
+                                    | ActivityInfo.FLAG_FINISH_ON_CLOSE_SYSTEM_DIALOGS);
+                            return redirected;
+                        });
+                hooked++;
+            }
+            IpcBridge.sendLog(4, "LSPosed-NG",
+                    "ParasiticManagerHost hooked " + supervisorCls.getSimpleName() + ".resolveActivity (" + hooked + ")");
+        } catch (Throwable t) {
+            IpcBridge.sendLog(5, "LSPosed-NG", "hookActivityResolution error: " + t);
+        }
+    }
+
+    /**
+     * Exact official LSPosed parity (`ParasiticManagerSystemHooker.hookSplashScreenSuppression`):
+     * Suppresses the stock Shell splash screen when launching `org.lsposed.manager`.
+     */
+    private static void hookSplashScreenSuppression(ClassLoader sysCl) {
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                Class<?> ctrlCls = Class.forName("com.android.server.wm.StartingSurfaceController", false, sysCl);
+                Class<?> arCls = Class.forName("com.android.server.wm.ActivityRecord", false, sysCl);
+                final Field infoField = arCls.getDeclaredField("info");
+                infoField.setAccessible(true);
+                for (Method m : ctrlCls.getDeclaredMethods()) {
+                    if ("createSplashScreenStartingSurface".equals(m.getName())) {
+                        HookBridge.registerHook(m, "lspd-ng:parasitic-splash", Integer.MAX_VALUE,
+                                HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                    Object[] args = chain.getArgsArray();
+                                    if (args.length >= 1 && args[0] != null) {
+                                        try {
+                                            Object ai = infoField.get(args[0]);
+                                            if (ai instanceof ActivityInfo
+                                                    && PARASITIC_MANAGER_PROCESS.equals(((ActivityInfo) ai).processName)) {
+                                                return null;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                    return chain.proceed();
+                                });
+                    }
+                }
+            } else {
+                String arName = Build.VERSION.SDK_INT >= 29
+                        ? "com.android.server.wm.ActivityRecord"
+                        : "com.android.server.am.ActivityRecord";
+                Class<?> arCls = Class.forName(arName, false, sysCl);
+                final Field infoField = arCls.getDeclaredField("info");
+                infoField.setAccessible(true);
+                for (Method m : arCls.getDeclaredMethods()) {
+                    if ("showStartingWindow".equals(m.getName())) {
+                        HookBridge.registerHook(m, "lspd-ng:parasitic-splash-legacy", Integer.MAX_VALUE,
+                                HookBridge.ExceptionPolicy.PROTECTIVE, "lspd", chain -> {
+                                    Object thiz = chain.getThisObject();
+                                    if (thiz != null) {
+                                        try {
+                                            Object ai = infoField.get(thiz);
+                                            if (ai instanceof ActivityInfo
+                                                    && PARASITIC_MANAGER_PROCESS.equals(((ActivityInfo) ai).processName)) {
+                                                return null;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                    return chain.proceed();
+                                });
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            IpcBridge.sendLog(5, "LSPosed-NG", "hookSplashScreenSuppression warning: " + t);
+        }
+    }
+
     private static void onSystemReady() {
         if (sBootReady) return;
         sBootReady = true;
@@ -80,10 +214,8 @@ public final class ParasiticManagerHost {
             sSystemContext = ctx;
             if (ctx == null) return;
 
-            // Register secret code (*#*#5776733#*#* & action.sh) + notification tap receiver
             new Handler(Looper.getMainLooper()).post(() -> {
                 registerReceivers(ctx);
-                // Show status notification if enabled in settings
                 String res = IpcBridge.daemonRpc(IpcBridge.OP_MANAGER_OP, "{\"op\":\"get_settings\"}");
                 boolean showNotif = res == null || !res.contains("\"status_notification\":false");
                 updateStatusNotification(showNotif);
@@ -190,10 +322,10 @@ public final class ParasiticManagerHost {
             intent.putExtra(EXTRA_PARASITIC, true);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                     | Intent.FLAG_ACTIVITY_NO_ANIMATION);
             startActivityAsUser(intent, 0);
-            IpcBridge.sendLog(4, "LSPosed-NG", "Launched Parasitic Manager via " + PARASITIC_HOST_PKG);
+            IpcBridge.sendLog(4, "LSPosed-NG",
+                    "Launched Parasitic Manager (" + PARASITIC_MANAGER_PROCESS + ") via " + PARASITIC_HOST_PKG);
         } catch (Throwable t) {
             IpcBridge.sendLog(6, "LSPosed-NG", "launchParasiticManager error: " + t);
         } finally {

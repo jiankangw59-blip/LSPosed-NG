@@ -110,6 +110,8 @@ impl DaemonState {
             }),
         };
 
+        ensure_webview_permissions();
+
         state.push_log(
             4,
             std::process::id(),
@@ -210,7 +212,12 @@ impl DaemonState {
             None
         };
 
-        let is_parasitic_host = !req.is_system_server && req.package_name == "com.android.shell";
+        let is_parasitic_host = !req.is_system_server
+            && (req.uid % 100_000) == 2000
+            && req.process_name == "org.lsposed.manager";
+        if is_parasitic_host {
+            ensure_webview_permissions();
+        }
 
         if !req.is_system_server
             && !is_parasitic_host
@@ -1177,6 +1184,66 @@ pub fn label_lsposed_file_fd(fd: std::os::unix::io::RawFd) {
 
 #[cfg(not(target_os = "android"))]
 pub fn label_lsposed_file_fd(_fd: i32) {}
+
+/// Official LSPosed parity (`ManagerService.ensureWebViewPermission`):
+/// WebView's Chromium browser process (running inside parasitic `com.android.shell`, UID 2000)
+/// creates unlinked shared-memory temp files (`.com.google.Chrome.XXXXXX`) in its credential-
+/// protected cache directory `/data/user/0/com.android.shell/cache` and passes their FDs to
+/// `sandboxed_process0` (`u:r:isolated_app:s0:c512,c768`).
+/// Because `shell_data_file` is NOT an `mlstrustedobject`, `isolated_app` cannot use FDs
+/// labeled `shell_data_file` and exits immediately, causing Chromium's `aw_browser_terminator`
+/// to SIGKILL the manager! Labeling `/data/user/0/com.android.shell/cache` recursively with
+/// `u:object_r:lsposed_file:s0` (`mlstrustedobject`) fixes WebView rendering permanently.
+#[cfg(target_os = "android")]
+pub fn ensure_webview_permissions() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fix_recursive(path: &Path, depth: u8) {
+        if depth > 8 {
+            return;
+        }
+        label_lsposed_file_path(path);
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::lstat(cpath.as_ptr(), &mut st) == 0 {
+                    if st.st_uid != 2000 || st.st_gid != 2000 {
+                        libc::lchown(cpath.as_ptr(), 2000, 2000);
+                    }
+                }
+            }
+        }
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    fix_recursive(&entry.path(), depth + 1);
+                }
+            }
+        }
+    }
+
+    let cache_dir = Path::new("/data/user/0/com.android.shell/cache");
+    if !cache_dir.exists() {
+        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o2771));
+    }
+    if cache_dir.exists() {
+        fix_recursive(cache_dir, 0);
+    }
+    let staged_dir = Path::new("/data/misc/lspd_ng");
+    if staged_dir.exists() {
+        label_lsposed_file_path(staged_dir);
+        let staged_apk = staged_dir.join("manager.apk");
+        if staged_apk.exists() {
+            label_lsposed_file_path(&staged_apk);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn ensure_webview_permissions() {}
 
 /// Collect all Android `shared_prefs/*.xml` files for `module_pkg` as root:
 ///   - When the same `group_name` exists in both `{misc_path}/prefs/{pkg}` and

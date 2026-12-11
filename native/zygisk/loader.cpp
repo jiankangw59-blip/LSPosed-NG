@@ -17,6 +17,19 @@ extern "C" int lspd_bridge_bootstrap(void *jni_env_raw, const LspnBridgeInitArgs
 
 namespace {
 
+// Process UID / GID constants matching Android android_filesystem_config.h
+constexpr uint32_t PER_USER_RANGE = 100000;
+constexpr uint32_t SHELL_UID = 2000;
+constexpr uint32_t SHARED_RELRO_UID = 1037;
+constexpr uint32_t FIRST_APP_ZYGOTE_ISOLATED_UID = 90000;
+constexpr uint32_t LAST_APP_ZYGOTE_ISOLATED_UID = 98999;
+constexpr uint32_t FIRST_ISOLATED_UID = 99000;
+constexpr uint32_t LAST_ISOLATED_UID = 99999;
+constexpr jint GID_INET = 3003;
+
+constexpr const char *PARASITIC_HOST_PKG = "com.android.shell";
+constexpr const char *PARASITIC_MANAGER_PROC = "org.lsposed.manager";
+
 // Extract package name from `/data/user/0/<pkg>` or `/data/data/<pkg>`,
 // falling back to process name prefix before ':'.
 void extract_package_name(const char *app_data_dir,
@@ -52,13 +65,20 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
+        should_inject_ = false;
+        is_parasitic_manager_ = false;
+        is_system_server_ = false;
+        uid_ = static_cast<uint32_t>(args->uid);
+
+        jstring orig_nice_name = args->nice_name;
+        jstring orig_data_dir = args->app_data_dir;
         const char *nice_name = nullptr;
         const char *data_dir = nullptr;
-        if (args->nice_name) {
-            nice_name = env_->GetStringUTFChars(args->nice_name, nullptr);
+        if (orig_nice_name) {
+            nice_name = env_->GetStringUTFChars(orig_nice_name, nullptr);
         }
-        if (args->app_data_dir) {
-            data_dir = env_->GetStringUTFChars(args->app_data_dir, nullptr);
+        if (orig_data_dir) {
+            data_dir = env_->GetStringUTFChars(orig_data_dir, nullptr);
         }
 
         extract_package_name(data_dir, nice_name, pkg_name_, sizeof(pkg_name_));
@@ -70,15 +90,74 @@ public:
             proc_name_[sizeof(proc_name_) - 1] = '\0';
         }
 
-        if (nice_name) env_->ReleaseStringUTFChars(args->nice_name, nice_name);
-        if (data_dir) env_->ReleaseStringUTFChars(args->app_data_dir, data_dir);
+        // Official LSPosed parity: dedicated parasitic manager process (`org.lsposed.manager`
+        // running under UID 2000 / `com.android.shell`).
+        //   1. Ensure GID_INET (3003) is present in both `new_gids` (native setgroups) and
+        //      original `args->gids` (Zygote#forkAndSpecialize NetworkUtils check).
+        //   2. Temporarily map `args->nice_name` to `com.android.shell` during Zygote
+        //      specialization so SELinux/AppOps specialize cleanly, then restore
+        //      `org.lsposed.manager` in `postAppSpecialize`.
+        const uint32_t app_id = uid_ % PER_USER_RANGE;
+        if (app_id == SHELL_UID && nice_name && strcmp(nice_name, PARASITIC_MANAGER_PROC) == 0) {
+            is_parasitic_manager_ = true;
+            LOGI("Parasitic manager process detected (%s, uid=%u)", nice_name, uid_);
 
-        uid_ = static_cast<uint32_t>(args->uid);
-        is_system_server_ = false;
+            jintArray orig_gids = args->gids;
+            if (orig_gids) {
+                jsize orig_len = env_->GetArrayLength(orig_gids);
+                bool has_inet = false;
+                jint *orig_elems = env_->GetIntArrayElements(orig_gids, nullptr);
+                if (orig_elems) {
+                    for (jsize i = 0; i < orig_len; ++i) {
+                        if (orig_elems[i] == GID_INET) {
+                            has_inet = true;
+                            break;
+                        }
+                    }
+                    if (!has_inet) {
+                        jintArray new_gids = env_->NewIntArray(orig_len + 1);
+                        if (new_gids && !env_->ExceptionCheck()) {
+                            env_->SetIntArrayRegion(new_gids, 0, orig_len, orig_elems);
+                            jint inet_gid = GID_INET;
+                            env_->SetIntArrayRegion(new_gids, orig_len, 1, &inet_gid);
+                            if (orig_len > 0) {
+                                // Ensure Zygote#forkAndSpecialize's containsInetGid(gids) sees INET
+                                env_->SetIntArrayRegion(orig_gids, 0, 1, &inet_gid);
+                            }
+                            args->gids = new_gids;
+                        } else if (env_->ExceptionCheck()) {
+                            env_->ExceptionClear();
+                        }
+                    }
+                    env_->ReleaseIntArrayElements(orig_gids, orig_elems, JNI_ABORT);
+                }
+            }
+            args->nice_name = env_->NewStringUTF(PARASITIC_HOST_PKG);
+        }
+
+        if (nice_name) env_->ReleaseStringUTFChars(orig_nice_name, nice_name);
+        if (data_dir) env_->ReleaseStringUTFChars(orig_data_dir, data_dir);
+
+        // Skip non-target processes before touching companion socket:
+        //   - No app_data_dir
+        //   - Child zygotes (webview_zygote, app_zygote)
+        //   - Isolated processes (WebView renderers 90000..99999) and SHARED_RELRO_UID (1037)
+        if (!args->app_data_dir ||
+            (args->is_child_zygote && *args->is_child_zygote) ||
+            (app_id >= FIRST_ISOLATED_UID && app_id <= LAST_ISOLATED_UID) ||
+            (app_id >= FIRST_APP_ZYGOTE_ISOLATED_UID && app_id <= LAST_APP_ZYGOTE_ISOLATED_UID) ||
+            app_id == SHARED_RELRO_UID) {
+            api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
         query_daemon_via_companion();
     }
 
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+    void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
+        if (is_parasitic_manager_ && args) {
+            args->nice_name = env_->NewStringUTF(PARASITIC_MANAGER_PROC);
+        }
         if (should_inject_) {
             bootstrap_in_memory();
         }
@@ -223,6 +302,7 @@ private:
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
     bool should_inject_ = false;
+    bool is_parasitic_manager_ = false;
     bool is_system_server_ = false;
     uint8_t api_flags_ = 0;
     uint32_t uid_ = 0;

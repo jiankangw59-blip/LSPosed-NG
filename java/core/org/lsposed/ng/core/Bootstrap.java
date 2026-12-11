@@ -125,7 +125,9 @@ public final class Bootstrap {
             SelfXposedService.installContextModeHook();
         }
         if (sIsParasiticHost) {
+            PrebuiltMethodsDeopter.deoptBootMethods();
             ParasiticClientHooker.arm();
+            return;
         }
         if (isSystemServer) {
             installSystemServerEntryHook();

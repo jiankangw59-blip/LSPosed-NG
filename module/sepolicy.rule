@@ -2,6 +2,7 @@ type lsposed_file file_type
 typeattribute lsposed_file mlstrustedobject
 allow domain lsposed_file dir *
 allow domain lsposed_file file *
+allow shell shell dir write
 allow system_server apk_data_file file execute
 allow system_server su unix_stream_socket { read write getattr getopt setopt shutdown }
 allow system_server magisk unix_stream_socket { read write getattr getopt setopt shutdown }
