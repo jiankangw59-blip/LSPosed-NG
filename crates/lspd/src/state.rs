@@ -352,21 +352,31 @@ impl DaemonState {
         let misc_path = guard.db.get_misc_path();
         let mut sqlite_prefs: HashMap<String, Vec<PreloadedPrefBlob>> = HashMap::new();
         for (row, _, _, _, _) in &resolved {
-            if let Ok(groups) = guard.db.list_remote_pref_groups(&row.module_pkg_name, user_id) {
-                let mut list = Vec::new();
-                for g in groups {
-                    if let Ok(map) = guard.db.get_remote_prefs(&row.module_pkg_name, user_id, &g) {
-                        if let Some(encoded) = encode_jser_pref_map(&map) {
-                            list.push(PreloadedPrefBlob {
-                                group_name: g,
-                                content: encoded,
-                            });
-                        }
+            let mut effective_uid = user_id;
+            let mut groups = guard
+                .db
+                .list_remote_pref_groups(&row.module_pkg_name, effective_uid)
+                .unwrap_or_default();
+            if groups.is_empty() && effective_uid != 0 {
+                effective_uid = 0;
+                groups = guard
+                    .db
+                    .list_remote_pref_groups(&row.module_pkg_name, 0)
+                    .unwrap_or_default();
+            }
+            let mut list = Vec::new();
+            for g in groups {
+                if let Ok(map) = guard.db.get_remote_prefs(&row.module_pkg_name, effective_uid, &g) {
+                    if let Some(encoded) = encode_jser_pref_map(&map) {
+                        list.push(PreloadedPrefBlob {
+                            group_name: g,
+                            content: encoded,
+                        });
                     }
                 }
-                if !list.is_empty() {
-                    sqlite_prefs.insert(row.module_pkg_name.clone(), list);
-                }
+            }
+            if !list.is_empty() {
+                sqlite_prefs.insert(row.module_pkg_name.clone(), list);
             }
         }
         drop(guard);
@@ -433,10 +443,16 @@ impl DaemonState {
     pub fn handle_remote_prefs(&self, module_pkg: &str, user_id: i32, group: &str) -> Vec<u8> {
         let guard = self.inner.lock().unwrap();
         let misc_path = guard.db.get_misc_path();
-        let map = guard
+        let mut map = guard
             .db
             .get_remote_prefs(module_pkg, user_id, group)
             .unwrap_or_default();
+        if map.is_empty() && user_id != 0 {
+            map = guard
+                .db
+                .get_remote_prefs(module_pkg, 0, group)
+                .unwrap_or_default();
+        }
         drop(guard);
 
         if let Some(encoded) = encode_jser_pref_map(&map) {
@@ -447,6 +463,14 @@ impl DaemonState {
         for p in overrides.into_iter().chain(base.into_iter()) {
             if p.group_name == group || p.group_name == group.trim_end_matches(".xml") {
                 return p.content.into_bytes();
+            }
+        }
+        if user_id != 0 {
+            let (base0, overrides0) = collect_module_prefs(module_pkg, 0, misc_path.as_deref());
+            for p in overrides0.into_iter().chain(base0.into_iter()) {
+                if p.group_name == group || p.group_name == group.trim_end_matches(".xml") {
+                    return p.content.into_bytes();
+                }
             }
         }
         b"{}".to_vec()

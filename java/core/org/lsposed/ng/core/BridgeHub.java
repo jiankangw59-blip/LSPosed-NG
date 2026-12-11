@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -59,9 +61,59 @@ public final class BridgeHub {
     private static volatile IBinder sManagerServiceBinder = null;
     private static volatile String sManagerApkPath = "/data/adb/modules/zygisk_lsposed/manager.apk";
 
+    public interface LocalPrefsListener {
+        void onPrefsDiff(Bundle diff);
+    }
+
     // (modulePkg + '\0' + group) -> list of target-app listener IBinders
     private static final ConcurrentHashMap<String, CopyOnWriteArrayList<IBinder>> PREFS_LISTENERS =
             new ConcurrentHashMap<>();
+
+    // (modulePkg + '\0' + group) -> list of in-process system_server listeners (registered before AMS exists!)
+    private static final ConcurrentHashMap<String, CopyOnWriteArrayList<LocalPrefsListener>> LOCAL_PREFS_LISTENERS =
+            new ConcurrentHashMap<>();
+
+    private static volatile ExecutorService sLocalPrefsExecutor = null;
+
+    private static ExecutorService getLocalPrefsExecutor() {
+        ExecutorService ex = sLocalPrefsExecutor;
+        if (ex != null) return ex;
+        synchronized (BridgeHub.class) {
+            if (sLocalPrefsExecutor == null) {
+                sLocalPrefsExecutor = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "Binder:prefs-dispatch");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return sLocalPrefsExecutor;
+        }
+    }
+
+    public static void registerLocalPrefsListener(String modulePkg, String group, LocalPrefsListener listener) {
+        if (modulePkg == null || group == null || listener == null) return;
+        String key = modulePkg + "\0" + group;
+        CopyOnWriteArrayList<LocalPrefsListener> list = LOCAL_PREFS_LISTENERS.computeIfAbsent(
+                key, k -> new CopyOnWriteArrayList<>());
+        if (!list.contains(listener)) {
+            list.add(listener);
+        }
+    }
+
+    private static Bundle cloneBundleViaParcel(Bundle src) {
+        Parcel p = Parcel.obtain();
+        try {
+            src.writeToParcel(p, 0);
+            p.setDataPosition(0);
+            Bundle copy = Bundle.CREATOR.createFromParcel(p);
+            copy.setClassLoader(RemotePreferences.class.getClassLoader());
+            return copy;
+        } catch (Throwable ignored) {
+            return new Bundle(src);
+        } finally {
+            p.recycle();
+        }
+    }
 
     // Cached per-module IXposedService Binders in system_server
     private static final ConcurrentHashMap<String, Binder> SELF_SERVICES = new ConcurrentHashMap<>();
@@ -243,7 +295,29 @@ public final class BridgeHub {
 
     static void broadcastPrefsDiff(String modulePkg, String group, Bundle diff) {
         if (modulePkg == null || group == null || diff == null) return;
-        CopyOnWriteArrayList<IBinder> list = PREFS_LISTENERS.get(modulePkg + "\0" + group);
+        String key = modulePkg + "\0" + group;
+
+        // 1. Dispatch to in-process system_server listeners on a clean non-Binder thread
+        //    so Binder.getCallingUid() is clean, updateRemotePreferences returns immediately,
+        //    and system_server modules registered before AMS publication always receive live diffs!
+        CopyOnWriteArrayList<LocalPrefsListener> localList = LOCAL_PREFS_LISTENERS.get(key);
+        if (localList != null && !localList.isEmpty()) {
+            Bundle snapshot = cloneBundleViaParcel(diff);
+            try {
+                getLocalPrefsExecutor().execute(() -> {
+                    for (LocalPrefsListener l : localList) {
+                        try {
+                            l.onPrefsDiff(snapshot);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 2. Dispatch to cross-process remote app listeners via oneway Binder
+        CopyOnWriteArrayList<IBinder> list = PREFS_LISTENERS.get(key);
         if (list == null || list.isEmpty()) return;
         for (IBinder cb : list) {
             Parcel p = Parcel.obtain();

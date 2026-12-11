@@ -5,6 +5,7 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Xml;
 import java.io.ByteArrayInputStream;
@@ -20,6 +21,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
@@ -48,6 +53,28 @@ public final class RemotePreferences implements SharedPreferences {
     private final CopyOnWriteArraySet<OnSharedPreferenceChangeListener> listeners = new CopyOnWriteArraySet<>();
     private final AtomicLong version = new AtomicLong(1);
     private volatile boolean subscribed = false;
+    private final AtomicBoolean localRegistered = new AtomicBoolean(false);
+    private final AtomicBoolean retryScheduled = new AtomicBoolean(false);
+    private volatile long lastPollMs = 0L;
+    private volatile long lastSubAttemptMs = 0L;
+    private final BridgeHub.LocalPrefsListener localCallback = this::applyDiffAndNotify;
+
+    private static volatile ScheduledExecutorService sRetryScheduler = null;
+
+    private static ScheduledExecutorService getRetryScheduler() {
+        ScheduledExecutorService ex = sRetryScheduler;
+        if (ex != null) return ex;
+        synchronized (RemotePreferences.class) {
+            if (sRetryScheduler == null) {
+                sRetryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "Binder:prefs-sync");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return sRetryScheduler;
+        }
+    }
 
     private final Binder changeCallback = new Binder() {
         @Override
@@ -103,38 +130,79 @@ public final class RemotePreferences implements SharedPreferences {
     }
 
     private void loadInitial() {
-        List<String> blobs = findPreloaded(modulePkg, group);
-        if (blobs != null && !blobs.isEmpty()) {
-            for (String raw : blobs) {
-                parseRawInto(raw, values);
-            }
-        }
-        // Overlay live daemon value if BridgeHub is available
         String live = IpcBridge.queryRemotePrefsJson(modulePkg, group);
-        if (live != null && live.length() > 2) {
+        if (live != null) {
             parseRawInto(live, values);
+            lastPollMs = SystemClock.uptimeMillis();
+        } else {
+            List<String> blobs = findPreloaded(modulePkg, group);
+            if (blobs != null && !blobs.isEmpty()) {
+                for (String raw : blobs) {
+                    parseRawInto(raw, values);
+                }
+            }
         }
         ensureSubscribed();
     }
 
     public void reload() {
+        syncLiveAndNotify(false);
+        ensureSubscribed();
+    }
+
+    public void refreshIfStale(long minIntervalMs) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastPollMs >= minIntervalMs) {
+            syncLiveAndNotify(false);
+            ensureSubscribed();
+        }
+    }
+
+    private void syncLiveAndNotify(boolean notifyListeners) {
+        String live = IpcBridge.queryRemotePrefsJson(modulePkg, group);
+        lastPollMs = SystemClock.uptimeMillis();
         ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
-        List<String> blobs = findPreloaded(modulePkg, group);
-        if (blobs != null) {
-            for (String raw : blobs) {
-                parseRawInto(raw, fresh);
+        if (live != null) {
+            parseRawInto(live, fresh);
+        } else {
+            List<String> blobs = findPreloaded(modulePkg, group);
+            if (blobs != null) {
+                for (String raw : blobs) {
+                    parseRawInto(raw, fresh);
+                }
             }
         }
-        String live = IpcBridge.queryRemotePrefsJson(modulePkg, group);
-        if (live != null && live.length() > 2) {
-            parseRawInto(live, fresh);
-        }
         if (!fresh.equals(values)) {
+            List<String> changedKeys = new ArrayList<>();
+            if (notifyListeners && !listeners.isEmpty()) {
+                for (Map.Entry<String, Object> e : values.entrySet()) {
+                    String k = e.getKey();
+                    Object oldV = e.getValue();
+                    Object newV = fresh.get(k);
+                    if (newV == null || !newV.equals(oldV)) {
+                        changedKeys.add(k);
+                    }
+                }
+                for (String k : fresh.keySet()) {
+                    if (!values.containsKey(k)) {
+                        changedKeys.add(k);
+                    }
+                }
+            }
             values.clear();
             values.putAll(fresh);
             version.incrementAndGet();
+            if (notifyListeners && !changedKeys.isEmpty()) {
+                for (String key : changedKeys) {
+                    for (OnSharedPreferenceChangeListener l : listeners) {
+                        try {
+                            l.onSharedPreferenceChanged(this, key);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
         }
-        ensureSubscribed();
     }
 
     public long getVersion() {
@@ -143,8 +211,46 @@ public final class RemotePreferences implements SharedPreferences {
 
     private void ensureSubscribed() {
         if (subscribed || modulePkg.isEmpty()) return;
+        if (IpcBridge.isSystemServer()) {
+            if (localRegistered.compareAndSet(false, true)) {
+                BridgeHub.registerLocalPrefsListener(modulePkg, group, localCallback);
+            }
+            subscribed = true;
+            return;
+        }
+        lastSubAttemptMs = SystemClock.uptimeMillis();
         if (BridgeHub.clientRegisterPrefsListener(modulePkg, group, changeCallback)) {
             subscribed = true;
+        } else {
+            scheduleSubscribeRetry(0);
+        }
+    }
+
+    private void maybeLazySubscribe() {
+        if (subscribed || modulePkg.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastSubAttemptMs >= 1000L) {
+            ensureSubscribed();
+        }
+    }
+
+    private void scheduleSubscribeRetry(int attempt) {
+        if (subscribed || attempt >= 15 || !retryScheduled.compareAndSet(false, true)) return;
+        long delayMs = Math.min(500L << Math.min(attempt, 3), 4000L);
+        try {
+            getRetryScheduler().schedule(() -> {
+                retryScheduled.set(false);
+                if (subscribed) return;
+                if (BridgeHub.clientRegisterPrefsListener(modulePkg, group, changeCallback)) {
+                    subscribed = true;
+                    // Catch up any changes that occurred before `activity` service was ready
+                    syncLiveAndNotify(true);
+                } else {
+                    scheduleSubscribeRetry(attempt + 1);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            retryScheduled.set(false);
         }
     }
 
@@ -183,6 +289,7 @@ public final class RemotePreferences implements SharedPreferences {
             }
         } else if (putObj instanceof Bundle) {
             Bundle pb = (Bundle) putObj;
+            pb.setClassLoader(RemotePreferences.class.getClassLoader());
             for (String k : pb.keySet()) {
                 Object v = pb.get(k);
                 if (v == null) values.remove(k);
@@ -322,11 +429,13 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public Map<String, ?> getAll() {
+        maybeLazySubscribe();
         return Collections.unmodifiableMap(new HashMap<>(values));
     }
 
     @Override
     public String getString(String key, String defValue) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         return v != null ? String.valueOf(v) : defValue;
     }
@@ -334,6 +443,7 @@ public final class RemotePreferences implements SharedPreferences {
     @SuppressWarnings("unchecked")
     @Override
     public Set<String> getStringSet(String key, Set<String> defValues) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         if (v instanceof Set<?>) {
             return (Set<String>) v;
@@ -350,6 +460,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public int getInt(String key, int defValue) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         if (v instanceof Number) return ((Number) v).intValue();
         if (v instanceof String) {
@@ -360,6 +471,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public long getLong(String key, long defValue) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         if (v instanceof Number) return ((Number) v).longValue();
         if (v instanceof String) {
@@ -370,6 +482,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public float getFloat(String key, float defValue) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         if (v instanceof Number) return ((Number) v).floatValue();
         if (v instanceof String) {
@@ -380,6 +493,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public boolean getBoolean(String key, boolean defValue) {
+        maybeLazySubscribe();
         Object v = values.get(key);
         if (v instanceof Boolean) return (Boolean) v;
         if (v instanceof String) return Boolean.parseBoolean((String) v);
@@ -388,6 +502,7 @@ public final class RemotePreferences implements SharedPreferences {
 
     @Override
     public boolean contains(String key) {
+        maybeLazySubscribe();
         return values.containsKey(key);
     }
 

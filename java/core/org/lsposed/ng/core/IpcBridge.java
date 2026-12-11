@@ -106,11 +106,9 @@ public final class IpcBridge {
             String req = "{\"module_pkg\":\"" + escape(modulePkg)
                     + "\",\"user_id\":" + userId
                     + ",\"group\":\"" + escape(group) + "\"}";
-            String res = daemonRpc(OP_REMOTE_PREFS_GET, req);
-            return res != null ? res : "{}";
+            return daemonRpc(OP_REMOTE_PREFS_GET, req);
         }
-        String viaBinder = BridgeHub.clientGetRemotePrefsJson(modulePkg, group);
-        return viaBinder != null ? viaBinder : "{}";
+        return BridgeHub.clientGetRemotePrefsJson(modulePkg, group);
     }
 
     public static String[] listRemoteFiles(String modulePkg) {

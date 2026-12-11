@@ -50,6 +50,10 @@ public class XSharedPreferences implements SharedPreferences {
     }
 
     public boolean hasFileChanged() {
+        if (delegate.getVersion() != lastVersion) {
+            return true;
+        }
+        delegate.refreshIfStale(500L);
         return delegate.getVersion() != lastVersion;
     }
 
